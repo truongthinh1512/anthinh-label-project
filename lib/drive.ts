@@ -1,0 +1,162 @@
+import type { DriveProjectFile, LabelProject } from "./types";
+
+const DRIVE_API = "https://www.googleapis.com/drive/v3";
+const UPLOAD_API = "https://www.googleapis.com/upload/drive/v3";
+const FOLDER_NAME = "Tomy_Labels_Data";
+
+async function driveRequest<T>(
+  token: string,
+  url: string,
+  init: RequestInit = {}
+): Promise<T> {
+  const response = await fetch(url, {
+    ...init,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      ...(init.headers ?? {})
+    }
+  });
+  if (!response.ok) {
+    const detail = await response.text();
+    throw new Error(`Google Drive lỗi (${response.status}): ${detail}`);
+  }
+  if (response.status === 204) return undefined as T;
+  return (await response.json()) as T;
+}
+
+export async function ensureDataFolder(token: string): Promise<string> {
+  const query = encodeURIComponent(
+    `name='${FOLDER_NAME}' and mimeType='application/vnd.google-apps.folder' and trashed=false`
+  );
+  const found = await driveRequest<{ files: { id: string }[] }>(
+    token,
+    `${DRIVE_API}/files?q=${query}&fields=files(id,name)&pageSize=100`
+  );
+  if (found.files.length > 0) return found.files[0].id;
+
+  const created = await driveRequest<{ id: string }>(token, `${DRIVE_API}/files`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      name: FOLDER_NAME,
+      mimeType: "application/vnd.google-apps.folder"
+    })
+  });
+  return created.id;
+}
+
+export async function listDriveProjects(token: string): Promise<DriveProjectFile[]> {
+  const folderId = await ensureDataFolder(token);
+  const query = encodeURIComponent(`'${folderId}' in parents and trashed=false`);
+  const files: DriveProjectFile[] = [];
+  let pageToken: string | undefined;
+  do {
+    const page = await driveRequest<{
+      files: DriveProjectFile[];
+      nextPageToken?: string;
+    }>(
+      token,
+      `${DRIVE_API}/files?q=${query}&orderBy=modifiedTime desc&fields=nextPageToken,files(id,name,modifiedTime)&pageSize=100${
+        pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ""
+      }`
+    );
+    files.push(...page.files);
+    pageToken = page.nextPageToken;
+  } while (pageToken);
+  return files.filter((file) => file.name.toLowerCase().endsWith(".json"));
+}
+
+export async function loadDriveProject(
+  token: string,
+  fileId: string
+): Promise<LabelProject> {
+  const response = await fetch(`${DRIVE_API}/files/${encodeURIComponent(fileId)}?alt=media`, {
+    headers: { Authorization: `Bearer ${token}` }
+  });
+  if (!response.ok) {
+    throw new Error(`Không thể mở dự án (${response.status}): ${await response.text()}`);
+  }
+  const value: unknown = await response.json();
+  if (!isLabelProject(value)) {
+    throw new Error("Tệp này không có cấu trúc dự án tem nhãn hợp lệ.");
+  }
+  return value;
+}
+
+export async function saveDriveProject(
+  token: string,
+  folderId: string,
+  project: LabelProject,
+  fileId?: string
+): Promise<DriveProjectFile> {
+  const boundary = `tomy_${Date.now()}_${Math.random().toString(16).slice(2)}`;
+  const metadata = fileId
+    ? { name: ensureJsonExtension(project.name) }
+    : {
+        name: ensureJsonExtension(project.name),
+        mimeType: "application/json",
+        parents: [folderId]
+      };
+  const multipartBody = [
+    `--${boundary}`,
+    "Content-Type: application/json; charset=UTF-8",
+    "",
+    JSON.stringify(metadata),
+    `--${boundary}`,
+    "Content-Type: application/json; charset=UTF-8",
+    "",
+    JSON.stringify(project),
+    `--${boundary}--`
+  ].join("\r\n");
+  const endpoint = fileId
+    ? `${UPLOAD_API}/files/${encodeURIComponent(fileId)}?uploadType=multipart`
+    : `${UPLOAD_API}/files?uploadType=multipart`;
+  return driveRequest<DriveProjectFile>(token, endpoint, {
+    method: fileId ? "PATCH" : "POST",
+    headers: { "Content-Type": `multipart/related; boundary=${boundary}` },
+    body: multipartBody
+  });
+}
+
+export async function renameDriveProject(
+  token: string,
+  fileId: string,
+  name: string
+): Promise<void> {
+  await driveRequest(token, `${DRIVE_API}/files/${encodeURIComponent(fileId)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name: ensureJsonExtension(name) })
+  });
+}
+
+export async function deleteDriveProject(token: string, fileId: string): Promise<void> {
+  await driveRequest(token, `${DRIVE_API}/files/${encodeURIComponent(fileId)}`, {
+    method: "DELETE"
+  });
+}
+
+export function ensureJsonExtension(name: string): string {
+  const trimmed = name.trim().replace(/\.json$/i, "");
+  return `${trimmed || "Du-an-tem"}.json`;
+}
+
+export function isLabelProject(value: unknown): value is LabelProject {
+  if (!value || typeof value !== "object") return false;
+  const project = value as Partial<LabelProject>;
+  const template = project.template;
+  return (
+    project.schemaVersion === 1 &&
+    typeof project.name === "string" &&
+    Array.isArray(project.cells) &&
+    !!template &&
+    Number.isInteger(template.cols) &&
+    Number.isInteger(template.rows) &&
+    project.cells.length === template.cols * template.rows &&
+    project.cells.every((cell) => typeof cell === "string") &&
+    !!project.format &&
+    typeof project.format.fontSize === "number" &&
+    Number.isFinite(project.offsetX) &&
+    Number.isFinite(project.offsetY)
+  );
+}
