@@ -1,9 +1,16 @@
 import type { Metadata } from "next";
+import { Roboto } from "next/font/google";
 import "./globals.css";
 
+const roboto = Roboto({
+  subsets: ["latin", "vietnamese"],
+  weight: ["400", "700"],
+  variable: "--font-roboto",
+  display: "swap"
+});
+
 export const metadata: Metadata = {
-  title: "Tomy Studio — Thiết kế tem nhãn",
-  description: "Thiết kế, lưu và in tem nhãn Tomy chuẩn khổ giấy A4."
+  title: "AnThinh",
 };
 
 export default function RootLayout({
@@ -12,7 +19,7 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="vi">
+    <html lang="vi" className={roboto.variable}>
       <body>{children}</body>
     </html>
   );

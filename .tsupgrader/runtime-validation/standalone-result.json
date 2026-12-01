@@ -1,0 +1,121 @@
+{
+  "planHash": "19615c2bb3c0d268af4c9d4b49066b6c4096eaf4e63ad14622da102c04d7dfd8",
+  "phase": "standalone",
+  "recordedAtUtc": "2026-11-30T07:33:52.8371573Z",
+  "retryCount": 1,
+  "resetBaseline": false,
+  "complete": true,
+  "result": {
+    "setupSucceeded": true,
+    "setupDurationMs": 0,
+    "setupFailureOutput": null,
+    "assertions": [
+      {
+        "name": "typecheck",
+        "kind": "process",
+        "verificationMethod": "exit-code",
+        "passed": true,
+        "timedOut": false,
+        "skipped": false,
+        "skippedReason": null,
+        "exitCode": 0,
+        "outputSample": "\r\n\u003E tomy-label-designer@1.0.0 typecheck\r\n\u003E tsc --noEmit\r\n\r\n",
+        "durationMs": 1926
+      },
+      {
+        "name": "production-build",
+        "kind": "process",
+        "verificationMethod": "exit-code",
+        "passed": true,
+        "timedOut": false,
+        "skipped": false,
+        "skippedReason": null,
+        "exitCode": 0,
+        "outputSample": "\r\n\u003E tomy-label-designer@1.0.0 build\r\n\u003E next build\r\n\r\n\u25B2 Next.js 16.4.6 (Turbopack)\r\n\u2713 Running next.config.mjs took 25ms\r\n\r\n  Creating an optimized production build ...\r\n\u2713 Compiled successfully in 1086ms\r\n  Running TypeScript ...\r\n  Finished TypeScript in 1733ms ...\r\n  Collecting page data using 4 workers ...\r\n  Generating static pages using 4 workers (0/3) ...\r\n\u2713 Generating static pages using 4 workers (3/3) in 780ms\r\n  Finalizing page optimization ...\r\n\r\nRoute (app)\r\n\u250C \u25CB /\r\n\u2514 \u25CB /_not-found\r\n\r\n\r\n\u25CB  (Static)  prerendered as static content\r\n\r\n",
+        "durationMs": 6073
+      },
+      {
+        "name": "tests-pass",
+        "kind": "process",
+        "verificationMethod": "test-results",
+        "passed": true,
+        "timedOut": false,
+        "skipped": false,
+        "skippedReason": null,
+        "exitCode": 0,
+        "outputSample": "\r\n\u003E tomy-label-designer@1.0.0 test\r\n\u003E vitest run\r\n\r\n\r\n RUN  v5.1.2 C:/Users/thinh/Documents/tengicungdc/anthinh-label-project\r\n\r\n\r\n Test Files  1 passed (1)\r\n      Tests  8 passed (8)\r\n   Start at  14:33:51\r\n   Duration  561ms (import 37%, transform 26%, worker 21%, tests 15%, environment 1%)\r\n\r\n",
+        "durationMs": 1343,
+        "testResults": {
+          "testFramework": "vitest",
+          "runnerDetectedFrom": "package_json",
+          "testsTotal": 8,
+          "testsPassed": 8,
+          "testsFailed": 0,
+          "testsSkipped": 0,
+          "parseFailed": false
+        }
+      },
+      {
+        "name": "home-route-200",
+        "kind": "http-probe",
+        "verificationMethod": "http-status",
+        "passed": true,
+        "timedOut": false,
+        "skipped": false,
+        "skippedReason": null,
+        "exitCode": null,
+        "outputSample": "HTTP 200\n\u003C!DOCTYPE html\u003E\u003Chtml lang=\u0022vi\u0022 class=\u0022hfpXZG_variable\u0022\u003E\u003Chead\u003E\u003Cmeta charSet=\u0022utf-8\u0022/\u003E\u003Cmeta name=\u0022viewport\u0022 content=\u0022width=device-width, initial-scale=1\u0022/\u003E\u003Clink rel=\u0022preload\u0022 href=\u0022/_next/static/media/c5f006ccf96c15fe-s.p.0a0h245ktd4x0.woff2\u0022 as=\u0022font\u0022 crossorigin=\u0022\u0022 type=\u0022font/woff2\u0022/\u003E\u003Clink rel=\u0022preload\u0022 href=\u0022/_next/static/media/e91a3f372062aa7f-s.p.1szw2e8s5ktgm.woff2\u0022 as=\u0022font\u0022 crossorigin=\u0022\u0022 type=\u0022font/woff2\u0022/\u003E\u003Clink rel=\u0022stylesheet\u0022 href=\u0022/_next/static/chunks/1y1eo9ft4sjh_.css\u0022 data-precedence=\u0022next\u0022/\u003E\u003Clink rel=\u0022preload\u0022 as=\u0022script\u0022 fetchPriority=\u0022low\u0022 href=\u0022/_next/static/chunks/0j1we3cwg31qe.js\u0022/\u003E\u003Cscript src=\u0022/_next/static/chunks/1cuyxw6v18rxx.js\u0022 async=\u0022\u0022\u003E\u003C/script\u003E\u003Cscript src=\u0022/_next/static/chunks/39_j1bdzreq0m.js\u0022 async=\u0022\u0022\u003E\u003C/script\u003E\u003Cscript src=\u0022/_next/static/chunks/turbopack-2u1d16houkiyo.js\u0022 async=\u0022\u0022\u003E\u003C/script\u003E\u003Cscript src=\u0022/_next/static/chunks/3qfy96eoyh-ek.js\u0022 async=\u0022\u0022\u003E\u003C/script\u003E\u003Cscript src=\u0022/_next/static/chunks/30i2qrjgjpzs5.js\u0022 async=\u0022\u0022\u003E\u003C/script\u003E\u003Ctitle\u003ETomy Studio \u2014 Thi\u1EBFt k\u1EBF tem nh\u00E3n\u003C/title\u003E\u003Cmeta name=\u0022description\u0022 content=\u0022Thi\u1EBFt k\u1EBF, l\u01B0u v\u00E0 in tem nh\u00E3n Tomy chu\u1EA9n kh\u1ED5 gi\u1EA5y A4.\u0022/\u003E\u003Cmeta name=\u0022next-size-adjust\u0022 content=\u0022\u0022/\u003E\u003Cscript src=\u0022/_next/static/chunks/0cz1d0mv5g_q7.js\u0022 noModule=\u0022\u0022\u003E\u003C/script\u003E\u003C/head\u003E\u003Cbody\u003E\u003Cdiv hidden=\u0022\u0022\u003E\u003C!--$--\u003E\u003C!--/$--\u003E\u003C/div\u003E\u003Cmain class=\u0022app-shell\u0022\u003E\u003Cheader class=\u0022topbar no-print\u0022\u003E\u003Cdiv class=\u0022brand-lockup\u0022\u003E\u003Cdiv class=\u0022brand-mark\u0022\u003E\u003Csvg width=\u002220\u0022 height=\u002220\u0022 viewBox=\u00220 0 24 24\u0022 fill=\u0022none\u0022 stroke=\u0022currentColor\u0022 stroke-width=\u00221.8\u0022 stroke-linecap=\u0022round\u0022 stroke-linejoin=\u0022round\u0022 aria-hidden=\u0022true\u0022\u003E\u003Cpath d=\u0022m12 3 1.9 5.8L20 11l-6.1 2.2L12 19l-2-5.8L4 11l6-2.2L12 3Z\u0022\u003E\u003C/path\u003E\u003Cpath d=\u0022m19 14 1 2.5 2.5 1-2.5 1L19 21l-1-2.5-2.5-1 2.5-1L19 14Z\u0022\u003E\u003C/path\u003E\u003C/svg\u003E\u003C/div\u003E\u003Cdiv\u003E\u003Cdiv class=\u0022brand-name\u0022\u003Etomy\u003Cspan\u003Estudio\u003C/span\u003E\u003C/div\u003E\u003Cdiv class=\u0022brand-caption\u0022\u003ELABEL DESIGNER\u003C/div\u003E\u003C/div\u003E\u003C/div\u003E\u003Cdiv class=\u0022topbar-divider\u0022\u003E\u003C/div\u003E\u003Cdiv class=\u0022document-title\u0022\u003E\u003Cinput aria-label=\u0022T\u00EAn d\u1EF1 \u00E1n\u0022 maxLength=\u0022100\u0022 value=\u0022D\u1EF1 \u00E1n tem m\u1EDBi\u0022/\u003E\u003Cspan class=\u0022draft-state\u0022\u003E\u003Ci\u003E\u003C/i\u003E B\u1EA3n nh\u00E1p t\u1EF1 \u0111\u1ED9ng l\u01B0u\u003C/span\u003E\u003C/div\u003E\u003Cdiv class=\u0022topbar-actions\u0022\u003E\u003Cbutton type=\u0022button\u0022 class=\u0022google-button\u0022\u003E\u003Csvg width=\u002217\u0022 height=\u002217\u0022 viewBox=\u00220 0 24 24\u0022 fill=\u0022none\u0022 stroke=\u0022currentColor\u0022 stroke-width=\u00221.8\u0022 stroke-linecap=\u0022round\u0022 stroke-linejoin=\u0022round\u0022 aria-hidden=\u0022true\u0022\u003E\u003Cpath d=\u0022m8 3-6 10 5 8h11l4-7-6-11z\u0022\u003E\u003C/path\u003E\u003Cpath d=\u0022m8 3 7 11\u0022\u003E\u003C/path\u003E\u003Cpath d=\u0022M2 13h13\u0022\u003E\u003C/path\u003E\u003Cpath d=\u0022m7 21 5-8\u0022\u003E\u003C/path\u003E\u003C/svg\u003EK\u1EBFt n\u1ED1i Drive\u003C/button\u003E\u003Cbutton type=\u0022button\u0022 class=\u0022primary-button\u0022\u003E\u003Csvg width=\u002217\u0022 height=\u002217\u0022 viewBox=\u00220 0 24 24\u0022 fill=\u0022none\u0022 stroke=\u0022currentColor\u0022 stroke-width=\u00221.8\u0022 stroke-linecap=\u0022round\u0022 stroke-linejoin=\u0022round\u0022 aria-hidden=\u0022true\u0022\u003E\u003Cpath d=\u0022M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2Z\u0022\u003E\u003C/path\u003E\u003Cpath d=\u0022M17 21v-8H7v8M7 3v5h8\u0022\u003E\u003C/path\u003E\u003C/svg\u003EL\u01B0u d\u1EF1 \u00E1n\u003C/button\u003E\u003Cbutton type=\u0022button\u0022 class=\u0022print-button\u0022 title=\u0022In tem\u0022\u003E\u003Csvg width=\u002217\u0022 height=\u002217\u0022 viewBox=\u00220 0 24 24\u0022 fill=\u0022none\u0022 stroke=\u0022currentColor\u0022 stroke-width=\u00221.8\u0022 stroke-linecap=\u0022round\u0022 stroke-linejoin=\u0022round\u0022 aria-hidden=\u0022true\u0022\u003E\u003Cpath d=\u0022M7 8V3h10v5\u0022\u003E\u003C/path\u003E\u003Cpath d=\u0022M7 17H5a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2\u0022\u003E\u003C/path\u003E\u003Cpath d=\u0022M7 14h10v7H7z\u0022\u003E\u003C/path\u003E\u003Cpath d=\u0022M17 11h.01\u0022\u003E\u003C/path\u003E\u003C/svg\u003E\u003Cspan\u003EIn tem\u003C/span\u003E\u003C/button\u003E\u003C/div\u003E\u003C/header\u003E\u003Csection class=\u0022format-ribbon no-print\u0022 aria-label=\u0022\u0110\u1ECBnh d\u1EA1ng tem\u0022\u003E\u003Cdiv class=\u0022ribbon-group template-picker\u0022\u003E\u003Cspan class=\u0022ribbon-label\u0022\u003EM\u1EAAU GI\u1EA4Y\u003C/span\u003E\u003Cselect aria-label=\u0022Ch\u1ECDn m\u1EABu gi\u1EA5y Tomy\u0022\u003E\u003Coptgroup label=\u0022M\u1EABu Tomy\u0022\u003E\u003Coption value=\u0022108\u0022 selected=\u0022\u0022\u003ETomy 108\u003C/option\u003E\u003Coption value=\u0022145\u0022\u003ETomy 145\u003C/option\u003E\u003Coption value=\u0022125\u0022\u003ETomy 125\u003C/option\u003E\u003Coption value=\u0022103\u0022\u003ETomy 103\u003C/option\u003E\u003Coption value=\u0022107\u0022\u003ETomy 107\u003C/option\u003E\u003C/optgroup\u003E\u003Coption value=\u0022custom\u0022\u003ET\u00F9y ch\u1EC9nh th\u00F4ng s\u1ED1\u2026\u003C/option\u003E\u003C/select\u003E\u003C/div\u003E\u003Cdiv class=\u0022ribbon-separator\u0022\u003E\u003C/div\u003E\u003Cdiv class=\u0022ribbon-group text-tools\u0022\u003E\u003Cspan class=\u0022ribbon-label\u0022\u003E\u0110\u1ECANH D\u1EA0NG\u003C/span\u003E\u003Cdiv class=\u0022format-controls\u0022\u003E\u003Clabel class=\u0022font-family-control\u0022\u003E\u003Cselect aria-label=\u0022Ph\u00F4ng ch\u1EEF\u0022 title=\u0022Ph\u00F4ng ch\u1EEF\u0022\u003E\u003Coption value=\u0022Arial\u0022 selected=\u0022\u0022\u003EArial\u003C/option\u003E\u003Coption value=\u0022Arial Narrow\u0022\u003EArial Narrow\u003C/option\u003E\u003Coption value=\u0022Calibri\u0022\u003ECalibri\u003C/option\u003E\u003Coption \n\u2026[truncated]",
+        "durationMs": 518
+      }
+    ],
+    "executions": [
+      {
+        "source": "typecheck",
+        "resolvedExecutable": "C:\\Program Files\\nodejs\\npm.CMD",
+        "args": [
+          "run",
+          "typecheck"
+        ],
+        "cwd": "C:\\Users\\thinh\\Documents\\tengicungdc\\anthinh-label-project",
+        "env": {},
+        "prependPath": [],
+        "platform": "win32"
+      },
+      {
+        "source": "production-build",
+        "resolvedExecutable": "C:\\Program Files\\nodejs\\npm.CMD",
+        "args": [
+          "run",
+          "build"
+        ],
+        "cwd": "C:\\Users\\thinh\\Documents\\tengicungdc\\anthinh-label-project",
+        "env": {},
+        "prependPath": [],
+        "platform": "win32"
+      },
+      {
+        "source": "tests-pass",
+        "resolvedExecutable": "C:\\Program Files\\nodejs\\npm.CMD",
+        "args": [
+          "test"
+        ],
+        "cwd": "C:\\Users\\thinh\\Documents\\tengicungdc\\anthinh-label-project",
+        "env": {},
+        "prependPath": [],
+        "platform": "win32"
+      },
+      {
+        "source": "home-route-200",
+        "resolvedExecutable": "C:\\Program Files\\nodejs\\node.EXE",
+        "args": [
+          "-e",
+          "const http=require(\u0027node:http\u0027);const fs=require(\u0027node:fs\u0027);http.createServer((req,res)=\u003E{if(req.url!==\u0027/\u0027){res.writeHead(404);res.end();return;}fs.createReadStream(\u0027out/index.html\u0027).on(\u0027error\u0027,()=\u003E{res.writeHead(500);res.end();}).pipe(res);}).listen(3411,\u0027127.0.0.1\u0027);"
+        ],
+        "cwd": "C:\\Users\\thinh\\Documents\\tengicungdc\\anthinh-label-project",
+        "env": {},
+        "prependPath": [],
+        "platform": "win32"
+      }
+    ]
+  }
+}

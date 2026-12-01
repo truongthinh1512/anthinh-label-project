@@ -1,8 +1,9 @@
-import type { DriveProjectFile, LabelProject } from "./types";
+import type { DriveEntry, DriveProjectFile, LabelProject } from "./types";
 
 const DRIVE_API = "https://www.googleapis.com/drive/v3";
 const UPLOAD_API = "https://www.googleapis.com/upload/drive/v3";
 const FOLDER_NAME = "Tomy_Labels_Data";
+const FOLDER_MIME_TYPE = "application/vnd.google-apps.folder";
 
 async function driveRequest<T>(
   token: string,
@@ -45,25 +46,51 @@ export async function ensureDataFolder(token: string): Promise<string> {
   return created.id;
 }
 
-export async function listDriveProjects(token: string): Promise<DriveProjectFile[]> {
-  const folderId = await ensureDataFolder(token);
+export async function listDriveEntries(token: string, folderId: string): Promise<DriveEntry[]> {
   const query = encodeURIComponent(`'${folderId}' in parents and trashed=false`);
-  const files: DriveProjectFile[] = [];
+  const entries: DriveEntry[] = [];
   let pageToken: string | undefined;
   do {
     const page = await driveRequest<{
-      files: DriveProjectFile[];
+      files: DriveEntry[];
       nextPageToken?: string;
     }>(
       token,
-      `${DRIVE_API}/files?q=${query}&orderBy=modifiedTime desc&fields=nextPageToken,files(id,name,modifiedTime)&pageSize=100${
+      `${DRIVE_API}/files?q=${query}&fields=nextPageToken,files(id,name,mimeType,modifiedTime)&pageSize=100${
         pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ""
       }`
     );
-    files.push(...page.files);
+    entries.push(...page.files);
     pageToken = page.nextPageToken;
   } while (pageToken);
-  return files.filter((file) => file.name.toLowerCase().endsWith(".json"));
+  return entries
+    .filter(
+      (entry) =>
+        entry.mimeType === FOLDER_MIME_TYPE ||
+        (entry.mimeType !== FOLDER_MIME_TYPE && entry.name.toLowerCase().endsWith(".json"))
+    )
+    .sort((left, right) => {
+      const leftIsFolder = left.mimeType === FOLDER_MIME_TYPE;
+      const rightIsFolder = right.mimeType === FOLDER_MIME_TYPE;
+      if (leftIsFolder !== rightIsFolder) return leftIsFolder ? -1 : 1;
+      return left.name.localeCompare(right.name, undefined, { sensitivity: "base" });
+    });
+}
+
+export async function createDriveFolder(
+  token: string,
+  parentFolderId: string,
+  name: string
+): Promise<DriveEntry> {
+  return driveRequest<DriveEntry>(token, `${DRIVE_API}/files`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      name: name.trim(),
+      mimeType: FOLDER_MIME_TYPE,
+      parents: [parentFolderId]
+    })
+  });
 }
 
 export async function loadDriveProject(
