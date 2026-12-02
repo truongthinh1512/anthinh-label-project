@@ -2,7 +2,7 @@ import type { DriveEntry, DriveProjectFile, LabelProject } from "./types";
 
 const DRIVE_API = "https://www.googleapis.com/drive/v3";
 const UPLOAD_API = "https://www.googleapis.com/upload/drive/v3";
-const FOLDER_NAME = "Tomy_Labels_Data";
+const FOLDER_NAME = "Tem các khổ";
 const FOLDER_MIME_TYPE = "application/vnd.google-apps.folder";
 
 async function driveRequest<T>(

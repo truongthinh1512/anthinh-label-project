@@ -156,7 +156,7 @@ function Icon({
   name,
   size = 17
 }: {
-  name: "print" | "drive" | "folder" | "save" | "plus" | "check" | "trash" | "copy" | "spark";
+  name: "print" | "drive" | "folder" | "save" | "plus" | "check" | "trash" | "copy" | "spark" | "refresh";
   size?: number;
 }) {
   const common = {
@@ -179,7 +179,8 @@ function Icon({
     check: <><path d="m5 12 4 4L19 6" /></>,
     trash: <><path d="M3 6h18M8 6V4h8v2m3 0-1 14H6L5 6m4 4v6m6-6v6" /></>,
     copy: <><rect x="8" y="8" width="13" height="13" rx="2" /><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3" /></>,
-    spark: <><path d="m12 3 1.9 5.8L20 11l-6.1 2.2L12 19l-2-5.8L4 11l6-2.2L12 3Z" /><path d="m19 14 1 2.5 2.5 1-2.5 1L19 21l-1-2.5-2.5-1 2.5-1L19 14Z" /></>
+    spark: <><path d="m12 3 1.9 5.8L20 11l-6.1 2.2L12 19l-2-5.8L4 11l6-2.2L12 3Z" /><path d="m19 14 1 2.5 2.5 1-2.5 1L19 21l-1-2.5-2.5-1 2.5-1L19 14Z" /></>,
+    refresh: <><path d="M20 7v5h-5" /><path d="M20 12a8 8 0 1 1-2.34-5.66L20 9" /></>
   };
   return <svg {...common}>{paths[name]}</svg>;
 }
@@ -224,6 +225,7 @@ export function LabelDesigner() {
   const [lineSpacingDraft, setLineSpacingDraft] = useState("1.15");
   const fontSizeInput = useRef<HTMLInputElement>(null);
   const lineSpacingInput = useRef<HTMLInputElement>(null);
+  const driveDialogRef = useRef<HTMLElement>(null);
   const [undoSnapshot, setUndoSnapshot] = useState<UndoSnapshot>();
   const [overflowIndices, setOverflowIndices] = useState<number[]>([]);
   const [calibrationMode, setCalibrationMode] = useState(false);
@@ -338,6 +340,21 @@ export function LabelDesigner() {
     }, NOTICE_DURATION_MS);
     return () => window.clearTimeout(timeout);
   }, [notice]);
+
+  useEffect(() => {
+    if (!driveModalOpen) return;
+    const bodyOverflow = document.body.style.overflow;
+    const documentOverflow = document.documentElement.style.overflow;
+    document.body.style.overflow = "hidden";
+    document.documentElement.style.overflow = "hidden";
+    driveDialogRef.current
+      ?.querySelector<HTMLElement>("button:not(:disabled), input:not(:disabled), select:not(:disabled)")
+      ?.focus();
+    return () => {
+      document.body.style.overflow = bodyOverflow;
+      document.documentElement.style.overflow = documentOverflow;
+    };
+  }, [driveModalOpen]);
 
   useEffect(() => {
     if (!calibrationMode) return;
@@ -922,7 +939,7 @@ export function LabelDesigner() {
             setBusy(true);
             const folderId = await ensureDataFolder(response.access_token!);
             setDriveFolderId(folderId);
-            setDriveFolderPath([{ id: folderId, name: "Tomy_Labels_Data" }]);
+            setDriveFolderPath([{ id: folderId, name: "Tem các khổ" }]);
             setDriveFiles(await listDriveEntries(response.access_token!, folderId));
             setDriveModalOpen(true);
             setNotice({ kind: "success", message: "Đã kết nối Google Drive." });
@@ -989,12 +1006,25 @@ export function LabelDesigner() {
       const folderId = driveFolderId ?? await ensureDataFolder(token);
       setDriveFolderId(folderId);
       if (driveFolderPath.length === 0) {
-        setDriveFolderPath([{ id: folderId, name: "Tomy_Labels_Data" }]);
+        setDriveFolderPath([{ id: folderId, name: "Tem các khổ" }]);
       }
       setDriveFiles(await listDriveEntries(token, folderId));
       setDriveModalOpen(true);
     } catch (error) {
       reportDriveError(error, "Không tải được danh sách.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function refreshDriveList() {
+    if (!token || !driveFolderId) return;
+    setBusy(true);
+    try {
+      setDriveFiles(await listDriveEntries(token, driveFolderId));
+      setNotice({ kind: "success", message: "Đã làm mới danh sách Google Drive." });
+    } catch (error) {
+      reportDriveError(error, "Không thể làm mới danh sách.");
     } finally {
       setBusy(false);
     }
@@ -1557,17 +1587,52 @@ export function LabelDesigner() {
       )}
 
       {driveModalOpen && (
-        <div className="modal-backdrop no-print" role="presentation" onMouseDown={(event) => {
-          if (token && event.target === event.currentTarget) setDriveModalOpen(false);
-        }}>
-          <section className="drive-dialog" role="dialog" aria-modal="true" aria-labelledby="drive-dialog-title">
+        <div className="modal-backdrop no-print" role="presentation">
+          <section
+            ref={driveDialogRef}
+            className="drive-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="drive-dialog-title"
+            onKeyDown={(event) => {
+              if (event.key === "Escape") {
+                event.preventDefault();
+                return;
+              }
+              if (event.key !== "Tab") return;
+              const focusable = Array.from(
+                event.currentTarget.querySelectorAll<HTMLElement>(
+                  'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])'
+                )
+              ).filter((element) => element.getClientRects().length > 0);
+              if (focusable.length === 0) {
+                event.preventDefault();
+                return;
+              }
+              const first = focusable[0];
+              const last = focusable[focusable.length - 1];
+              if (event.shiftKey && (document.activeElement === first || !event.currentTarget.contains(document.activeElement))) {
+                event.preventDefault();
+                last.focus();
+              } else if (!event.shiftKey && (document.activeElement === last || !event.currentTarget.contains(document.activeElement))) {
+                event.preventDefault();
+                first.focus();
+              }
+            }}
+          >
             <div className="dialog-heading">
               <div className="dialog-icon"><Icon name="drive" size={20} /></div>
               <div>
                 <h2 id="drive-dialog-title">{token ? "Google Drive của bạn" : "Kết nối Google Drive"}</h2>
-                <p>{token ? driveFolderPath.map((folder) => folder.name).join(" / ") : "Cần kết nối Drive để tiếp tục."}</p>
+                <p>
+                  {token
+                    ? currentFileId
+                      ? driveFolderPath.map((folder) => folder.name).join(" / ")
+                      : "Chọn dự án đã đặt tên hoặc tạo dự án mới để bắt đầu chỉnh sửa."
+                    : "Cần kết nối Drive để tiếp tục."}
+                </p>
               </div>
-              {token && (
+              {token && currentFileId && (
                 <button type="button" className="close-button" onClick={() => setDriveModalOpen(false)} aria-label="Đóng">×</button>
               )}
             </div>
@@ -1625,19 +1690,43 @@ export function LabelDesigner() {
                       className="secondary-button"
                       disabled={busy}
                       onClick={() => {
-                        setFolderCreatorOpen((open) => !open);
-                        setFolderNameDraft("");
+                        if (folderCreatorOpen) {
+                          setFolderCreatorOpen(false);
+                          setFolderNameDraft("");
+                        } else {
+                          setFolderCreatorOpen(true);
+                          setProjectCreatorOpen(false);
+                          setNewProjectNameDraft("");
+                          setFolderNameDraft("");
+                        }
                       }}
                     >
                       + Thư mục
                     </button>
                     <button
                       type="button"
+                      className="secondary-button"
+                      disabled={busy || !driveFolderId}
+                      onClick={() => void refreshDriveList()}
+                      title="Làm mới danh sách Drive"
+                    >
+                      <Icon name="refresh" size={14} />
+                      Làm mới
+                    </button>
+                    <button
+                      type="button"
                       className="small-primary"
                       disabled={busy || !driveFolderId}
                       onClick={() => {
-                        if (!projectCreatorOpen) setNewProjectNameDraft("");
-                        setProjectCreatorOpen(true);
+                        if (projectCreatorOpen) {
+                          setProjectCreatorOpen(false);
+                          setNewProjectNameDraft("");
+                        } else {
+                          setProjectCreatorOpen(true);
+                          setFolderCreatorOpen(false);
+                          setFolderNameDraft("");
+                          setNewProjectNameDraft("");
+                        }
                       }}
                     >
                       <Icon name="plus" size={14} />
@@ -1772,7 +1861,9 @@ export function LabelDesigner() {
                 </div>
                 <div className="dialog-footer">
                   <span>Chỉ liệt kê thư mục và dự án tem trong vùng AnThinh.</span>
-                  <button type="button" className="secondary-button" onClick={() => setDriveModalOpen(false)}>Đóng</button>
+                  {currentFileId && (
+                    <button type="button" className="secondary-button" onClick={() => setDriveModalOpen(false)}>Đóng</button>
+                  )}
                 </div>
               </>
             )}
