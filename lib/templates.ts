@@ -72,6 +72,18 @@ export const TOMY_TEMPLATES: LabelTemplate[] = [
     marginLeft: 5,
     gapX: 0,
     gapY: 0
+  },
+  {
+    id: "tem-thung",
+    name: "Tem thùng",
+    cols: 2,
+    rows: 5,
+    labelWidth: 95,
+    labelHeight: 55.4,
+    marginTop: 10,
+    marginLeft: 10,
+    gapX: 0,
+    gapY: 0
   }
 ];
 

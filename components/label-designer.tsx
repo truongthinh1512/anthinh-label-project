@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { ChangeEvent } from "react";
+import type { ChangeEvent, KeyboardEvent as ReactKeyboardEvent } from "react";
 import Image from "next/image";
 import { SheetCanvas } from "./sheet-canvas";
 import {
@@ -24,13 +24,16 @@ import {
   adjustTextRunFontSizes,
   formatAtTextRange,
   formatTextRunRange,
+  getSelectedLineIndices,
   isLocalDraftNewer,
+  reconcileLineAlignments,
   reconcileTextRuns,
   wouldDiscardGridData
 } from "@/lib/editor-operations";
 import type {
   DriveEntry,
   DriveProjectFile,
+  CellLineAlignments,
   InlineTextFormat,
   LabelProject,
   LabelTemplate,
@@ -41,7 +44,7 @@ import type { GoogleTokenResponse } from "@/lib/google-identity";
 
 const DRAFT_KEY = "tomy-labels-draft-v1";
 const PRESETS_KEY = "tomy-labels-custom-presets-v1";
-const GOOGLE_SCOPE = "https://www.googleapis.com/auth/drive.file";
+const GOOGLE_SCOPE = "https://www.googleapis.com/auth/drive";
 const DRIVE_FOLDER_MIME_TYPE = "application/vnd.google-apps.folder";
 const NOTICE_DURATION_MS = 4000;
 const clientId = process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID ?? "";
@@ -56,6 +59,7 @@ type UndoSnapshot = {
   format: TextFormat;
   cellFormats: Record<number, TextFormat>;
   cellTextRuns: Record<number, TextRun[]>;
+  cellLineAlignments: CellLineAlignments;
 };
 
 function isTemplate(value: unknown): value is LabelTemplate {
@@ -84,7 +88,7 @@ function validFormat(value: unknown): value is TextFormat {
     format.fontSize >= 4 &&
     format.fontSize <= 72 &&
     typeof format.bold === "boolean" &&
-    ["left", "center", "right"].includes(format.align ?? "") &&
+    ["left", "center", "right", "justify"].includes(format.align ?? "") &&
     (format.verticalAlign === undefined ||
       ["top", "middle", "bottom"].includes(format.verticalAlign)) &&
     typeof format.lineSpacing === "number" &&
@@ -95,6 +99,51 @@ function validFormat(value: unknown): value is TextFormat {
 
 function normalizeFormat(value: TextFormat): TextFormat {
   return { ...DEFAULT_FORMAT, ...value };
+}
+
+function projectSnapshot(project: LabelProject): string {
+  return JSON.stringify({
+    name: project.name.trim().replace(/\.json$/i, "") || "Tem mới",
+    template: project.template,
+    offsetX: project.offsetX,
+    offsetY: project.offsetY,
+    cells: project.cells,
+    cellLineAlignments: project.cellLineAlignments ?? {},
+    format: normalizeFormat(project.format),
+    cellFormats: Object.fromEntries(
+      Object.entries(project.cellFormats ?? {}).map(([index, format]) => [
+        index,
+        normalizeFormat(format)
+      ])
+    ),
+    cellTextRuns: project.cellTextRuns ?? {}
+  });
+}
+
+function containDialogFocus(event: ReactKeyboardEvent<HTMLElement>) {
+  if (event.key === "Escape") {
+    event.preventDefault();
+    return;
+  }
+  if (event.key !== "Tab") return;
+  const focusable = Array.from(
+    event.currentTarget.querySelectorAll<HTMLElement>(
+      'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])'
+    )
+  ).filter((element) => element.getClientRects().length > 0);
+  if (focusable.length === 0) {
+    event.preventDefault();
+    return;
+  }
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  if (event.shiftKey && (document.activeElement === first || !event.currentTarget.contains(document.activeElement))) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && (document.activeElement === last || !event.currentTarget.contains(document.activeElement))) {
+    event.preventDefault();
+    first.focus();
+  }
 }
 
 function restoreSavedTemplate(template: LabelTemplate): LabelTemplate {
@@ -130,6 +179,21 @@ function validTextRuns(value: unknown, cellCount: number): value is Record<numbe
   });
 }
 
+function validCellLineAlignments(value: unknown, cells: string[]): value is CellLineAlignments {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  return Object.entries(value).every(([cellIndex, lines]) => {
+    const index = Number(cellIndex);
+    if (!Number.isInteger(index) || index < 0 || index >= cells.length) return false;
+    if (!lines || typeof lines !== "object" || Array.isArray(lines)) return false;
+    return Object.entries(lines).every(([lineIndex, alignment]) =>
+      Number.isInteger(Number(lineIndex)) &&
+      Number(lineIndex) >= 0 &&
+      Number(lineIndex) < cells[index].split("\n").length &&
+      ["left", "center", "right", "justify"].includes(String(alignment))
+    );
+  });
+}
+
 function isValidProject(value: unknown): value is LabelProject {
   if (!isLabelProject(value)) return false;
   if (
@@ -148,7 +212,9 @@ function isValidProject(value: unknown): value is LabelProject {
         Number(index) < value.cells.length &&
         validFormat(cellFormat)
     ) &&
-    validTextRuns(textRuns, value.cells.length)
+    validTextRuns(textRuns, value.cells.length) &&
+    (value.cellLineAlignments === undefined ||
+      validCellLineAlignments(value.cellLineAlignments, value.cells))
   );
 }
 
@@ -156,7 +222,7 @@ function Icon({
   name,
   size = 17
 }: {
-  name: "print" | "drive" | "folder" | "save" | "plus" | "check" | "trash" | "copy" | "spark" | "refresh";
+  name: "print" | "drive" | "folder" | "save" | "plus" | "check" | "trash" | "copy" | "spark" | "refresh" | "label";
   size?: number;
 }) {
   const common = {
@@ -180,7 +246,8 @@ function Icon({
     trash: <><path d="M3 6h18M8 6V4h8v2m3 0-1 14H6L5 6m4 4v6m6-6v6" /></>,
     copy: <><rect x="8" y="8" width="13" height="13" rx="2" /><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3" /></>,
     spark: <><path d="m12 3 1.9 5.8L20 11l-6.1 2.2L12 19l-2-5.8L4 11l6-2.2L12 3Z" /><path d="m19 14 1 2.5 2.5 1-2.5 1L19 21l-1-2.5-2.5-1 2.5-1L19 14Z" /></>,
-    refresh: <><path d="M20 7v5h-5" /><path d="M20 12a8 8 0 1 1-2.34-5.66L20 9" /></>
+    refresh: <><path d="M20 7v5h-5" /><path d="M20 12a8 8 0 1 1-2.34-5.66L20 9" /></>,
+    label: <><path d="M20.59 13.41 11 3.83A2 2 0 0 0 9.59 3H4a1 1 0 0 0-1 1v5.59a2 2 0 0 0 .59 1.41l9.58 9.59a2 2 0 0 0 2.83 0l3.59-3.59a2 2 0 0 0 0-2.59Z" /><circle cx="7.5" cy="7.5" r="1" /></>
   };
   return <svg {...common}>{paths[name]}</svg>;
 }
@@ -217,6 +284,8 @@ export function LabelDesigner() {
   const [format, setFormat] = useState<TextFormat>(DEFAULT_FORMAT);
   const [cellFormats, setCellFormats] = useState<Record<number, TextFormat>>({});
   const [cellTextRuns, setCellTextRuns] = useState<Record<number, TextRun[]>>({});
+  const [cellLineAlignments, setCellLineAlignments] = useState<CellLineAlignments>({});
+  const [lineAlignmentChangeToken, setLineAlignmentChangeToken] = useState(0);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [selectedCellIndices, setSelectedCellIndices] = useState<number[]>([0]);
   const [textSelection, setTextSelection] = useState<TextSelection>();
@@ -226,14 +295,17 @@ export function LabelDesigner() {
   const fontSizeInput = useRef<HTMLInputElement>(null);
   const lineSpacingInput = useRef<HTMLInputElement>(null);
   const driveDialogRef = useRef<HTMLElement>(null);
+  const unsavedDialogRef = useRef<HTMLElement>(null);
+  const savedDriveProjectRef = useRef<LabelProject | undefined>(undefined);
   const [undoSnapshot, setUndoSnapshot] = useState<UndoSnapshot>();
   const [overflowIndices, setOverflowIndices] = useState<number[]>([]);
   const [calibrationMode, setCalibrationMode] = useState(false);
   const [offsetX, setOffsetX] = useState(0);
   const [offsetY, setOffsetY] = useState(0);
-  const [projectName, setProjectName] = useState("Dự án tem mới");
+  const [projectName, setProjectName] = useState("Tem mới");
   const [currentFileId, setCurrentFileId] = useState<string>();
   const [currentFileName, setCurrentFileName] = useState<string>();
+  const [savedDriveSnapshot, setSavedDriveSnapshot] = useState<string>();
   const [presets, setPresets] = useState<LabelTemplate[]>([]);
   const [presetName, setPresetName] = useState("");
   const [customEditorOpen, setCustomEditorOpen] = useState(false);
@@ -244,6 +316,7 @@ export function LabelDesigner() {
   const [driveFolderId, setDriveFolderId] = useState<string>();
   const [driveFolderPath, setDriveFolderPath] = useState<DriveFolderCrumb[]>([]);
   const [driveModalOpen, setDriveModalOpen] = useState(true);
+  const [unsavedPromptOpen, setUnsavedPromptOpen] = useState(false);
   const [folderNameDraft, setFolderNameDraft] = useState("");
   const [folderCreatorOpen, setFolderCreatorOpen] = useState(false);
   const [newProjectNameDraft, setNewProjectNameDraft] = useState("");
@@ -260,18 +333,78 @@ export function LabelDesigner() {
   const cellCount = template.cols * template.rows;
   const printable = templateFitsA4(template, offsetX, offsetY) && cellCount <= 800;
   const draftKey = draftStorageKey(DRAFT_KEY, currentFileId);
+  const currentProjectSnapshot = useMemo(
+    () => projectSnapshot({
+      schemaVersion: 1,
+      name: projectName,
+      template,
+      offsetX,
+      offsetY,
+      cells,
+      cellLineAlignments,
+      format,
+      cellFormats,
+      cellTextRuns,
+      updatedAt: ""
+    }),
+    [
+      projectName,
+      template,
+      offsetX,
+      offsetY,
+      cells,
+      cellLineAlignments,
+      format,
+      cellFormats,
+      cellTextRuns
+    ]
+  );
+  const hasUnsavedDriveChanges = Boolean(
+    currentFileId && savedDriveSnapshot !== currentProjectSnapshot
+  );
   const baseSelectedFormat = normalizeFormat(cellFormats[selectedIndex] ?? format);
   const activeTextSelection = textSelection?.index === selectedIndex ? textSelection : undefined;
-  const selectedInlineFormat = activeTextSelection
-    ? formatAtTextRange(
-        cellTextRuns[selectedIndex],
+  const activeLineIndices =
+    activeTextSelection && selectedCellIndices.length === 1
+      ? getSelectedLineIndices(
         cells[selectedIndex] ?? "",
         activeTextSelection.start,
-        activeTextSelection.end,
-        baseSelectedFormat
+        activeTextSelection.end
       )
+      : [];
+  const selectedInlineFormat = activeTextSelection
+    ? formatAtTextRange(
+      cellTextRuns[selectedIndex],
+      cells[selectedIndex] ?? "",
+      activeTextSelection.start,
+      activeTextSelection.end,
+      baseSelectedFormat
+    )
     : undefined;
-  const selectedFormat = { ...baseSelectedFormat, ...selectedInlineFormat };
+  const activeLineAlignments = activeLineIndices.map(
+    (lineIndex) => cellLineAlignments[selectedIndex]?.[lineIndex] ?? baseSelectedFormat.align
+  );
+  const selectedLineAlignment =
+    activeLineAlignments.length > 0 &&
+    activeLineAlignments.every((alignment) => alignment === activeLineAlignments[0])
+      ? activeLineAlignments[0]
+      : undefined;
+  const selectedFormat = {
+    ...baseSelectedFormat,
+    ...selectedInlineFormat,
+    ...(selectedLineAlignment ? { align: selectedLineAlignment } : {})
+  };
+  const alignmentTargetDescription = activeLineIndices.length
+    ? "dòng đã chọn"
+    : selectedCellIndices.length > 1
+      ? "các ô đã chọn"
+      : "toàn bộ ô";
+  const alignmentLabels: Record<TextFormat["align"], string> = {
+    left: "trái",
+    center: "giữa",
+    right: "phải",
+    justify: "đều hai bên"
+  };
   useEffect(() => {
     if (document.activeElement !== fontSizeInput.current) {
       setFontSizeDraft(String(selectedFormat.fontSize));
@@ -342,19 +475,20 @@ export function LabelDesigner() {
   }, [notice]);
 
   useEffect(() => {
-    if (!driveModalOpen) return;
+    if (!driveModalOpen && !unsavedPromptOpen) return;
     const bodyOverflow = document.body.style.overflow;
     const documentOverflow = document.documentElement.style.overflow;
     document.body.style.overflow = "hidden";
     document.documentElement.style.overflow = "hidden";
-    driveDialogRef.current
+    const activeDialog = unsavedPromptOpen ? unsavedDialogRef.current : driveDialogRef.current;
+    activeDialog
       ?.querySelector<HTMLElement>("button:not(:disabled), input:not(:disabled), select:not(:disabled)")
       ?.focus();
     return () => {
       document.body.style.overflow = bodyOverflow;
       document.documentElement.style.overflow = documentOverflow;
     };
-  }, [driveModalOpen]);
+  }, [driveModalOpen, unsavedPromptOpen]);
 
   useEffect(() => {
     if (!calibrationMode) return;
@@ -386,6 +520,7 @@ export function LabelDesigner() {
             )
           );
           setCellTextRuns(parsed.cellTextRuns ?? {});
+          setCellLineAlignments(parsed.cellLineAlignments ?? {});
           setOffsetX(parsed.offsetX);
           setOffsetY(parsed.offsetY);
           setCustomEditorOpen(Boolean(parsed.template.custom));
@@ -401,9 +536,8 @@ export function LabelDesigner() {
     } catch (error) {
       setNotice({
         kind: "error",
-        message: `Không đọc được dữ liệu trên thiết bị: ${
-          error instanceof Error ? error.message : "lỗi không xác định"
-        }`
+        message: `Không đọc được dữ liệu trên thiết bị: ${error instanceof Error ? error.message : "lỗi không xác định"
+          }`
       });
     } finally {
       setHydrated(true);
@@ -412,6 +546,18 @@ export function LabelDesigner() {
 
   useEffect(() => {
     if (!hydrated) return;
+    if (currentFileId && !hasUnsavedDriveChanges) {
+      try {
+        window.localStorage.removeItem(draftKey);
+      } catch (error) {
+        setNotice({
+          kind: "error",
+          message: `Không thể xóa bản nháp đã lưu: ${error instanceof Error ? error.message : "bộ nhớ trình duyệt không khả dụng"
+            }`
+        });
+      }
+      return;
+    }
     const draft: LabelProject = {
       schemaVersion: 1,
       name: projectName,
@@ -419,6 +565,7 @@ export function LabelDesigner() {
       offsetX,
       offsetY,
       cells,
+      cellLineAlignments,
       format,
       cellFormats,
       cellTextRuns,
@@ -429,12 +576,25 @@ export function LabelDesigner() {
     } catch (error) {
       setNotice({
         kind: "error",
-        message: `Không thể lưu bản nháp cục bộ: ${
-          error instanceof Error ? error.message : "bộ nhớ trình duyệt không khả dụng"
-        }`
+        message: `Không thể lưu bản nháp cục bộ: ${error instanceof Error ? error.message : "bộ nhớ trình duyệt không khả dụng"
+          }`
       });
     }
-  }, [hydrated, projectName, template, offsetX, offsetY, cells, format, cellFormats, cellTextRuns, draftKey]);
+  }, [
+    hydrated,
+    currentFileId,
+    hasUnsavedDriveChanges,
+    projectName,
+    template,
+    offsetX,
+    offsetY,
+    cells,
+    cellLineAlignments,
+    format,
+    cellFormats,
+    cellTextRuns,
+    draftKey
+  ]);
 
   const setCell = useCallback((index: number, value: string, selectionStart: number) => {
     if (index < 0 || index >= cells.length) return;
@@ -457,11 +617,46 @@ export function LabelDesigner() {
       else delete next[index];
       return next;
     });
+    setCellLineAlignments((previous) => {
+      const current = previous[index];
+      if (!current) return previous;
+      const reconciled = reconcileLineAlignments(oldValue, value, current);
+      const next = { ...previous };
+      if (reconciled) next[index] = reconciled;
+      else delete next[index];
+      return next;
+    });
     setUndoSnapshot(undefined);
   }, [cells, cellTextRuns, cellFormats, format]);
 
+  function setCellLineAlignment(
+    cellIndex: number,
+    lineIndices: number[],
+    alignment: TextFormat["align"]
+  ) {
+    setCellLineAlignments((previous) => {
+      const lines = { ...(previous[cellIndex] ?? {}) };
+      lineIndices.forEach((lineIndex) => {
+        lines[lineIndex] = alignment;
+      });
+      const next = { ...previous };
+      if (Object.keys(lines).length) next[cellIndex] = lines;
+      else delete next[cellIndex];
+      return next;
+    });
+    setLineAlignmentChangeToken((current) => current + 1);
+    setUndoSnapshot(undefined);
+  }
+
   function rememberBulkEdit() {
-    setUndoSnapshot({ template, cells, format, cellFormats, cellTextRuns });
+    setUndoSnapshot({
+      template,
+      cells,
+      format,
+      cellFormats,
+      cellTextRuns,
+      cellLineAlignments
+    });
   }
 
   function undoBulkEdit() {
@@ -471,6 +666,7 @@ export function LabelDesigner() {
     setFormat(undoSnapshot.format);
     setCellFormats(undoSnapshot.cellFormats);
     setCellTextRuns(undoSnapshot.cellTextRuns);
+    setCellLineAlignments(undoSnapshot.cellLineAlignments);
     setUndoSnapshot(undefined);
     setSelectedIndex(0);
     setNotice({ kind: "success", message: "Đã hoàn tác thao tác hàng loạt gần nhất." });
@@ -482,8 +678,12 @@ export function LabelDesigner() {
 
   function changeTemplate(nextTemplate: LabelTemplate) {
     const nextCellCount = nextTemplate.cols * nextTemplate.rows;
+    const discardsLineAlignments = Object.entries(cellLineAlignments).some(
+      ([index, lines]) => Number(index) >= nextCellCount && Object.keys(lines).length > 0
+    );
     if (
-      wouldDiscardGridData(cells, cellFormats, cellTextRuns, nextCellCount) &&
+      (wouldDiscardGridData(cells, cellFormats, cellTextRuns, nextCellCount) ||
+        discardsLineAlignments) &&
       !window.confirm("Mẫu mới nhỏ hơn và sẽ xóa nội dung hoặc định dạng ở các tem ngoài lưới. Tiếp tục?")
     ) {
       return false;
@@ -499,6 +699,11 @@ export function LabelDesigner() {
       )
     );
     setCellTextRuns((previous) =>
+      Object.fromEntries(
+        Object.entries(previous).filter(([index]) => Number(index) < nextCellCount)
+      )
+    );
+    setCellLineAlignments((previous) =>
       Object.fromEntries(
         Object.entries(previous).filter(([index]) => Number(index) < nextCellCount)
       )
@@ -533,8 +738,12 @@ export function LabelDesigner() {
       return;
     }
     const nextCellCount = next.cols * next.rows;
+    const discardsLineAlignments = Object.entries(cellLineAlignments).some(
+      ([index, lines]) => Number(index) >= nextCellCount && Object.keys(lines).length > 0
+    );
     if (
-      wouldDiscardGridData(cells, cellFormats, cellTextRuns, nextCellCount) &&
+      (wouldDiscardGridData(cells, cellFormats, cellTextRuns, nextCellCount) ||
+        discardsLineAlignments) &&
       !window.confirm("Giảm số tem sẽ xóa nội dung hoặc định dạng ngoài lưới mới. Tiếp tục?")
     ) {
       return;
@@ -550,6 +759,9 @@ export function LabelDesigner() {
     setCellTextRuns((previous) =>
       Object.fromEntries(Object.entries(previous).filter(([index]) => Number(index) < nextCellCount))
     );
+    setCellLineAlignments((previous) =>
+      Object.fromEntries(Object.entries(previous).filter(([index]) => Number(index) < nextCellCount))
+    );
     if (!templateFitsA4(next)) {
       setNotice({
         kind: "error",
@@ -561,6 +773,11 @@ export function LabelDesigner() {
   }
 
   function updateFormat<K extends FormatControl>(key: K, value: TextFormat[K]) {
+    if (key === "align" && activeLineIndices.length > 0) {
+      setCellLineAlignment(selectedIndex, activeLineIndices, value as TextFormat["align"]);
+      return;
+    }
+
     if (
       selectedCellIndices.length === 1 &&
       activeTextSelection &&
@@ -603,6 +820,14 @@ export function LabelDesigner() {
       });
       return updated;
     });
+
+    if (key === "align") {
+      setCellLineAlignments((previous) => {
+        const updated = { ...previous };
+        targetIndices.forEach((index) => delete updated[index]);
+        return updated;
+      });
+    }
 
     if (Object.keys(inlinePatch).length) {
       setCellTextRuns((previous) => {
@@ -741,6 +966,16 @@ export function LabelDesigner() {
         ? Object.fromEntries(Array.from({ length: cellCount }, (_, index) => [index, cellTextRuns[selectedIndex]]))
         : {}
     );
+    setCellLineAlignments(
+      selectedIndex in cellLineAlignments
+        ? Object.fromEntries(
+          Array.from({ length: cellCount }, (_, index) => [
+            index,
+            cellLineAlignments[selectedIndex]
+          ])
+        )
+        : {}
+    );
     setNotice({ kind: "success", message: "Đã nhân bản nội dung ô đang chọn ra toàn bộ trang." });
   }
 
@@ -763,6 +998,7 @@ export function LabelDesigner() {
     let previousIndex = cells.findIndex((cell) => cell.trim().length > 0);
     const nextFormats = { ...cellFormats };
     const nextRuns = { ...cellTextRuns };
+    const nextLineAlignments = { ...cellLineAlignments };
     nextCells.forEach((cell, index) => {
       if (cell.trim()) {
         previousIndex = index;
@@ -771,8 +1007,19 @@ export function LabelDesigner() {
         if (cellTextRuns[previousIndex]) nextRuns[index] = cellTextRuns[previousIndex];
       }
     });
+    previousIndex = -1;
+    cells.forEach((cell, index) => {
+      if (cell.trim()) {
+        previousIndex = index;
+      } else if (previousIndex >= 0 && cellLineAlignments[previousIndex]) {
+        nextLineAlignments[index] = cellLineAlignments[previousIndex];
+      } else {
+        delete nextLineAlignments[index];
+      }
+    });
     setCellFormats(nextFormats);
     setCellTextRuns(nextRuns);
+    setCellLineAlignments(nextLineAlignments);
     setNotice({ kind: "success", message: "Đã điền các ô trống theo nội dung gần nhất." });
   }
 
@@ -782,6 +1029,7 @@ export function LabelDesigner() {
     setCells(createEmptyCells(template));
     setCellFormats({});
     setCellTextRuns({});
+    setCellLineAlignments({});
     setNotice({ kind: "success", message: "Đã xóa nội dung toàn bộ trang." });
   }
 
@@ -791,18 +1039,20 @@ export function LabelDesigner() {
       rememberBulkEdit();
       const next = [...cells];
       const nextRuns = { ...cellTextRuns };
+      const nextLineAlignments = { ...cellLineAlignments };
       plan.updates.forEach(({ index, value }) => {
         next[index] = value;
         delete nextRuns[index];
+        delete nextLineAlignments[index];
       });
       setCells(next);
       setCellTextRuns(nextRuns);
+      setCellLineAlignments(nextLineAlignments);
     }
     setNotice({
       kind: "info",
-      message: `Đã dán ${plan.updates.length} ô${plan.overwritten ? `, ghi đè ${plan.overwritten} ô` : ""}${
-        plan.skipped ? `, bỏ qua ${plan.skipped} ô vượt ngoài lưới` : ""
-      }.`
+      message: `Đã dán ${plan.updates.length} ô${plan.overwritten ? `, ghi đè ${plan.overwritten} ô` : ""}${plan.skipped ? `, bỏ qua ${plan.skipped} ô vượt ngoài lưới` : ""
+        }.`
     });
   }
 
@@ -853,6 +1103,21 @@ export function LabelDesigner() {
       });
       return next;
     });
+    setCellLineAlignments((current) => {
+      const next = { ...current };
+      indices.forEach((index) => {
+        const row = Math.floor(index / template.cols);
+        const column = index % template.cols;
+        const source = direction === "down"
+          ? top * template.cols + column
+          : row * template.cols + left;
+        if (source !== index) {
+          if (current[source]) next[index] = current[source];
+          else delete next[index];
+        }
+      });
+      return next;
+    });
   }
 
   function fillHandle(sourceIndices: number[], destinationIndex: number) {
@@ -875,6 +1140,14 @@ export function LabelDesigner() {
       return next;
     });
     setCellFormats((current) => {
+      const next = { ...current };
+      plan.updates.forEach(({ index, sourceIndex }) => {
+        if (current[sourceIndex]) next[index] = current[sourceIndex];
+        else delete next[index];
+      });
+      return next;
+    });
+    setCellLineAlignments((current) => {
       const next = { ...current };
       plan.updates.forEach(({ index, sourceIndex }) => {
         if (current[sourceIndex]) next[index] = current[sourceIndex];
@@ -963,11 +1236,12 @@ export function LabelDesigner() {
   function currentProject(): LabelProject {
     return {
       schemaVersion: 1,
-      name: projectName.trim() || "Dự án tem mới",
+      name: projectName.trim() || "Tem mới",
       template,
       offsetX,
       offsetY,
       cells,
+      cellLineAlignments,
       format,
       cellFormats,
       cellTextRuns,
@@ -975,28 +1249,45 @@ export function LabelDesigner() {
     };
   }
 
-  async function saveToDrive() {
+  async function saveToDrive(): Promise<boolean> {
     if (!token || !driveFolderId) {
       setNotice({ kind: "info", message: "Kết nối Google Drive trước khi lưu dự án." });
       setDriveModalOpen(true);
-      return;
+      return false;
     }
     setBusy(true);
     try {
-      const saved = await saveDriveProject(token, driveFolderId, currentProject(), currentFileId);
+      const project = currentProject();
+      const saved = await saveDriveProject(token, driveFolderId, project, currentFileId);
+      const savedProject = {
+        ...project,
+        name: saved.name.replace(/\.json$/i, "")
+      };
+      savedDriveProjectRef.current = savedProject;
+      setSavedDriveSnapshot(projectSnapshot(savedProject));
       setCurrentFileId(saved.id);
       setCurrentFileName(saved.name);
-      setProjectName(saved.name.replace(/\.json$/i, ""));
-      setDriveFiles(await listDriveEntries(token, driveFolderId));
-      setNotice({ kind: "success", message: "Đã lưu dự án lên Google Drive." });
+      setProjectName(savedProject.name);
+      try {
+        setDriveFiles(await listDriveEntries(token, driveFolderId));
+        setNotice({ kind: "success", message: "Đã lưu dự án lên Google Drive." });
+      } catch (error) {
+        reportDriveError(error, "Đã lưu tem lên Drive nhưng không tải mới được danh sách.");
+      }
+      return true;
     } catch (error) {
       reportDriveError(error, "Lưu dự án thất bại.");
+      return false;
     } finally {
       setBusy(false);
     }
   }
 
-  async function openDriveList() {
+  async function openDriveList(skipUnsavedCheck = false) {
+    if (!skipUnsavedCheck && currentFileId && hasUnsavedDriveChanges) {
+      setUnsavedPromptOpen(true);
+      return;
+    }
     if (!token) {
       setDriveModalOpen(true);
       return;
@@ -1060,6 +1351,47 @@ export function LabelDesigner() {
     }
   }
 
+  async function discardDriveChangesAndContinue() {
+    const savedProject = savedDriveProjectRef.current;
+    if (!savedProject) {
+      setNotice({ kind: "error", message: "Không tìm thấy phiên bản đã lưu để khôi phục." });
+      return;
+    }
+
+    setProjectName(savedProject.name);
+    setTemplate(savedProject.template);
+    setCells(savedProject.cells);
+    setCellLineAlignments(savedProject.cellLineAlignments ?? {});
+    setFormat(normalizeFormat(savedProject.format));
+    setCellFormats(
+      Object.fromEntries(
+        Object.entries(savedProject.cellFormats ?? {}).map(([index, cellFormat]) => [
+          index,
+          normalizeFormat(cellFormat)
+        ])
+      )
+    );
+    setCellTextRuns(savedProject.cellTextRuns ?? {});
+    setOffsetX(savedProject.offsetX);
+    setOffsetY(savedProject.offsetY);
+    setSelectedIndex(0);
+    setSelectedCellIndices([0]);
+    setTextSelection(undefined);
+    setUndoSnapshot(undefined);
+    setOverflowIndices([]);
+    setSavedDriveSnapshot(projectSnapshot(savedProject));
+    setCustomEditorOpen(Boolean(savedProject.template.custom));
+    setUnsavedPromptOpen(false);
+    await openDriveList(true);
+  }
+
+  async function saveDriveChangesAndContinue() {
+    const saved = await saveToDrive();
+    if (!saved) return;
+    setUnsavedPromptOpen(false);
+    await openDriveList(true);
+  }
+
   async function createDriveSubfolder(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const name = folderNameDraft.trim();
@@ -1089,6 +1421,7 @@ export function LabelDesigner() {
       offsetX: 0,
       offsetY: 0,
       cells: createEmptyCells(template),
+      cellLineAlignments: {},
       format: DEFAULT_FORMAT,
       cellFormats: {},
       cellTextRuns: {},
@@ -1096,11 +1429,14 @@ export function LabelDesigner() {
     };
     try {
       const saved = await saveDriveProject(token, driveFolderId, freshProject);
+      savedDriveProjectRef.current = freshProject;
+      setSavedDriveSnapshot(projectSnapshot(freshProject));
       setProjectName(freshProject.name);
       setCurrentFileId(saved.id);
       setCurrentFileName(saved.name);
       setTemplate(freshProject.template);
       setCells(freshProject.cells);
+      setCellLineAlignments({});
       setFormat(DEFAULT_FORMAT);
       setCellFormats({});
       setCellTextRuns({});
@@ -1116,9 +1452,9 @@ export function LabelDesigner() {
       setDriveModalOpen(false);
       setProjectCreatorOpen(false);
       setNewProjectNameDraft("");
-      setNotice({ kind: "success", message: "Đã tạo dự án mới trong thư mục đang mở." });
+      setNotice({ kind: "success", message: "Đã tạo tem mới trong thư mục đang mở." });
     } catch (error) {
-      reportDriveError(error, "Tạo dự án mới thất bại.");
+      reportDriveError(error, "Tạo tem mới thất bại.");
     } finally {
       setBusy(false);
     }
@@ -1132,7 +1468,13 @@ export function LabelDesigner() {
       if (!isValidProject(loaded) || loaded.cells.length > 800) {
         throw new Error("Dự án có thông số sai hoặc vượt giới hạn lưới.");
       }
-      let project = loaded;
+      const driveVersion = {
+        ...loaded,
+        name: loaded.name || file.name.replace(/\.json$/i, "")
+      };
+      savedDriveProjectRef.current = driveVersion;
+      setSavedDriveSnapshot(projectSnapshot(driveVersion));
+      let project = driveVersion;
       let recoveredLocalDraft = false;
       let draftWarning: string | undefined;
       try {
@@ -1149,13 +1491,13 @@ export function LabelDesigner() {
           }
         }
       } catch (error) {
-        draftWarning = `Không thể đọc bản nháp riêng của dự án: ${
-            error instanceof Error ? error.message : "lỗi không xác định"
+        draftWarning = `Không thể đọc bản nháp riêng của dự án: ${error instanceof Error ? error.message : "lỗi không xác định"
           }. Đã mở phiên bản Google Drive.`;
       }
       setProjectName(project.name || file.name.replace(/\.json$/i, ""));
       setTemplate(project.template);
       setCells(project.cells);
+      setCellLineAlignments(project.cellLineAlignments ?? {});
       setFormat(normalizeFormat(project.format));
       setCellFormats(
         Object.fromEntries(
@@ -1180,11 +1522,11 @@ export function LabelDesigner() {
       setNotice(draftWarning
         ? { kind: "error", message: draftWarning }
         : {
-            kind: "success",
-            message: recoveredLocalDraft
-              ? `Đã khôi phục bản nháp cục bộ mới hơn cho "${file.name}".`
-              : `Đã mở "${file.name}".`
-          });
+          kind: "success",
+          message: recoveredLocalDraft
+            ? `Đã khôi phục bản nháp cục bộ mới hơn cho "${file.name}".`
+            : `Đã mở "${file.name}".`
+        });
     } catch (error) {
       reportDriveError(error, "Mở dự án thất bại.");
     } finally {
@@ -1223,6 +1565,8 @@ export function LabelDesigner() {
       if (currentFileId === file.id) {
         setCurrentFileId(undefined);
         setCurrentFileName(undefined);
+        savedDriveProjectRef.current = undefined;
+        setSavedDriveSnapshot(undefined);
       }
       setNotice({ kind: "success", message: "Đã xóa dự án khỏi Google Drive." });
     } catch (error) {
@@ -1268,16 +1612,16 @@ export function LabelDesigner() {
             loading="eager"
           />
         </div>
-        <div className="topbar-divider" />
+        {/* <div className="topbar-divider" /> */}
         <div className="header-format-tools" aria-label="Định dạng tem">
-        <div className="ribbon-group template-picker">
-          <span className="ribbon-label">MẪU GIẤY</span>
-          <select
-            value={templateSelectValue}
-            onChange={(event) => applyTemplateOption(event.target.value)}
-            aria-label="Chọn mẫu giấy Tomy"
-          >
-            <optgroup label="Mẫu Tomy">
+          <div className="ribbon-group template-picker">
+            <span className="ribbon-label">MẪU GIẤY</span>
+            <select
+              value={templateSelectValue}
+              onChange={(event) => applyTemplateOption(event.target.value)}
+              aria-label="Chọn mẫu giấy"
+            >
+              {/* <optgroup label="Mẫu giấy Tomy">
               {TOMY_TEMPLATES.map((item) => (
                 <option value={item.id} key={item.id}>{item.name}</option>
               ))}
@@ -1287,124 +1631,146 @@ export function LabelDesigner() {
                 {presets.map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}
               </optgroup>
             )}
-            <option value="custom">Tùy chỉnh thông số…</option>
-          </select>
-        </div>
-        <div className="ribbon-separator" />
-        <div className="ribbon-group text-tools">
-          <span className="ribbon-label">ĐỊNH DẠNG</span>
-          <div className="format-controls">
-            <label className="font-family-control">
-              <select
-                value={selectedFormat.fontFamily}
-                onChange={(event) =>
-                  updateFormat("fontFamily", event.target.value as TextFormat["fontFamily"])
-                }
-                aria-label="Phông chữ"
-                title="Phông chữ"
-              >
-                {Object.keys(FONT_FAMILIES).map((family) => (
-                  <option value={family} key={family}>{family}</option>
-                ))}
-              </select>
-            </label>
-            <div className="font-size-control" title="Cỡ chữ từ 4 đến 72 pt">
+            <option value="custom">Tùy chỉnh thông số…</option> */}
+              {TOMY_TEMPLATES.map((item) => (
+                <option value={item.id} key={item.id}>
+                  {item.name}
+                </option>
+              ))}
+
+              {presets.length > 0 && (
+                <>
+                  {presets.map((item) => (
+                    <option value={item.id} key={item.id}>
+                      {item.name}
+                    </option>
+                  ))}
+                </>
+              )}
+            </select>
+          </div>
+          <div className="ribbon-separator" />
+          <div className="ribbon-group text-tools">
+            <span className="ribbon-label">ĐỊNH DẠNG</span>
+            <div className="format-controls">
+              <label className="font-family-control">
+                <select
+                  value={selectedFormat.fontFamily}
+                  onChange={(event) =>
+                    updateFormat("fontFamily", event.target.value as TextFormat["fontFamily"])
+                  }
+                  aria-label="Phông chữ"
+                  title="Phông chữ"
+                >
+                  {Object.keys(FONT_FAMILIES).map((family) => (
+                    <option value={family} key={family}>{family}</option>
+                  ))}
+                </select>
+              </label>
+              <div className="font-size-control" title="Cỡ chữ từ 4 đến 72 pt">
+                <button
+                  type="button"
+                  className="number-stepper-button"
+                  aria-label="Giảm cỡ chữ"
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => adjustFontSize(-0.5)}
+                >−</button>
+                <input
+                  ref={fontSizeInput}
+                  type="text"
+                  inputMode="decimal"
+                  value={fontSizeDraft}
+                  onChange={(event) => changeFontSizeDraft(event.target.value)}
+                  onBlur={commitFontSizeDraft}
+                  aria-label="Cỡ chữ, pt"
+                />
+                <span>pt</span>
+                <button
+                  type="button"
+                  className="number-stepper-button"
+                  aria-label="Tăng cỡ chữ"
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => adjustFontSize(0.5)}
+                >+</button>
+              </div>
               <button
                 type="button"
-                className="number-stepper-button"
-                aria-label="Giảm cỡ chữ"
-                onMouseDown={(event) => event.preventDefault()}
-                onClick={() => adjustFontSize(-0.5)}
-              >−</button>
-              <input
-                ref={fontSizeInput}
-                type="text"
-                inputMode="decimal"
-                value={fontSizeDraft}
-                onChange={(event) => changeFontSizeDraft(event.target.value)}
-                onBlur={commitFontSizeDraft}
-                aria-label="Cỡ chữ, pt"
-              />
-              <span>pt</span>
-              <button
-                type="button"
-                className="number-stepper-button"
-                aria-label="Tăng cỡ chữ"
-                onMouseDown={(event) => event.preventDefault()}
-                onClick={() => adjustFontSize(0.5)}
-              >+</button>
-            </div>
-            <button
-              type="button"
-              className={`format-icon-button${selectedFormat.bold ? " active" : ""}`}
-              onClick={() => updateFormat("bold", !selectedFormat.bold)}
-              aria-label="In đậm"
-              title="In đậm"
-            ><strong>B</strong></button>
-            <span className="format-mini-separator" />
-            {(["left", "center", "right"] as const).map((alignment) => (
-              <button
-                type="button"
-                key={alignment}
-                className={`format-icon-button align-icon${selectedFormat.align === alignment ? " active" : ""}`}
-                onClick={() => updateFormat("align", alignment)}
-                aria-label={`Căn ${alignment === "left" ? "trái" : alignment === "center" ? "giữa" : "phải"}`}
-                title={`Căn ${alignment === "left" ? "trái" : alignment === "center" ? "giữa" : "phải"}`}
-              ><span className={`align-glyph ${alignment}`} /></button>
-            ))}
-            <label className="vertical-align-control">
-              <select
-                value={selectedFormat.verticalAlign}
-                onChange={(event) =>
-                  updateFormat("verticalAlign", event.target.value as TextFormat["verticalAlign"])
-                }
-                aria-label="Căn dọc"
-                title="Căn dọc trong tem"
-              >
-                <option value="top">Trên</option>
-                <option value="middle">Giữa</option>
-                <option value="bottom">Dưới</option>
-              </select>
-            </label>
-            <div className="line-spacing-control" title="Khoảng cách dòng từ 0,7 đến 3">
-              <span>↕</span>
-              <button
-                type="button"
-                className="number-stepper-button"
-                aria-label="Giảm khoảng cách dòng"
-                onClick={() => adjustLineSpacing(-0.05)}
-              >−</button>
-              <input
-                ref={lineSpacingInput}
-                type="text"
-                inputMode="decimal"
-                value={lineSpacingDraft}
-                onChange={(event) => changeLineSpacingDraft(event.target.value)}
-                onBlur={commitLineSpacingDraft}
-                aria-label="Khoảng cách dòng"
-              />
-              <button
-                type="button"
-                className="number-stepper-button"
-                aria-label="Tăng khoảng cách dòng"
-                onClick={() => adjustLineSpacing(0.05)}
-              >+</button>
+                className={`format-icon-button${selectedFormat.bold ? " active" : ""}`}
+                onClick={() => updateFormat("bold", !selectedFormat.bold)}
+                aria-label="In đậm"
+                title="In đậm"
+              ><strong>B</strong></button>
+              <span className="format-mini-separator" />
+              {(["left", "center", "right", "justify"] as const).map((alignment) => (
+                <button
+                  type="button"
+                  key={alignment}
+                  className={`format-icon-button align-icon${selectedFormat.align === alignment ? " active" : ""}`}
+                  onClick={() => updateFormat("align", alignment)}
+                  aria-label={`Căn ${alignmentLabels[alignment]} ${alignmentTargetDescription}`}
+                  title={`Căn ${alignmentLabels[alignment]} ${alignmentTargetDescription}`}
+                ><span className={`align-glyph ${alignment}`} /></button>
+              ))}
+              <label className="vertical-align-control">
+                <select
+                  value={selectedFormat.verticalAlign}
+                  onChange={(event) =>
+                    updateFormat("verticalAlign", event.target.value as TextFormat["verticalAlign"])
+                  }
+                  aria-label="Căn dọc"
+                  title="Căn dọc trong tem"
+                >
+                  <option value="top">Trên</option>
+                  <option value="middle">Giữa</option>
+                  <option value="bottom">Dưới</option>
+                </select>
+              </label>
+              <div className="line-spacing-control" title="Khoảng cách dòng từ 0,7 đến 3">
+                <span>↕</span>
+                <button
+                  type="button"
+                  className="number-stepper-button"
+                  aria-label="Giảm khoảng cách dòng"
+                  onClick={() => adjustLineSpacing(-0.05)}
+                >−</button>
+                <input
+                  ref={lineSpacingInput}
+                  type="text"
+                  inputMode="decimal"
+                  value={lineSpacingDraft}
+                  onChange={(event) => changeLineSpacingDraft(event.target.value)}
+                  onBlur={commitLineSpacingDraft}
+                  aria-label="Khoảng cách dòng"
+                />
+                <button
+                  type="button"
+                  className="number-stepper-button"
+                  aria-label="Tăng khoảng cách dòng"
+                  onClick={() => adjustLineSpacing(0.05)}
+                >+</button>
+              </div>
             </div>
           </div>
-        </div>
         </div>
         <div className="topbar-actions">
           <button
             type="button"
             className={`google-button${token ? " connected" : ""}`}
-            onClick={token ? openDriveList : () => setDriveModalOpen(true)}
+            onClick={() => void openDriveList()}
             disabled={busy || (!googleReady && Boolean(clientId))}
             style={{ fontSize: "10px" }}
           >
             <Icon name={token ? "folder" : "drive"} />
-            {token ? "Drive của tôi" : "Kết nối Drive"}
+            {token ? "Drive" : "Kết nối Drive"}
           </button>
-          <button type="button" className="primary-button" onClick={saveToDrive} disabled={busy} style={{ fontSize: "10px" }}>
+          <button
+            type="button"
+            className="primary-button"
+            onClick={() => void saveToDrive()}
+            disabled={busy || Boolean(currentFileId && !hasUnsavedDriveChanges)}
+            title={currentFileId && !hasUnsavedDriveChanges ? "Tem đã được cập nhật trên Drive" : "Lưu thay đổi lên Google Drive"}
+            style={{ fontSize: "10px" }}
+          >
             <Icon name="save" />
             {currentFileId ? "Cập nhật" : "Lưu dự án"}
           </button>
@@ -1416,7 +1782,7 @@ export function LabelDesigner() {
             title={!printable ? "Thông số hoặc Offset đang vượt vùng in A4" : "In tem"}
           >
             <Icon name="print" />
-            <span>In tem</span>
+            <span>In</span>
           </button>
         </div>
       </header>
@@ -1425,22 +1791,21 @@ export function LabelDesigner() {
         <aside className="settings-sidebar no-print">
           <div className="sidebar-section sidebar-project-section">
             <div className="section-title">
-              <span>File JSON</span>
-              <Icon name="save" size={14} />
+              <span>Tên tem</span>
             </div>
             <button
               type="button"
               className="sidebar-project-file"
               disabled={busy}
-              title={currentFileName ?? "Chưa mở file JSON"}
-              onClick={() => token ? void openDriveList() : setDriveModalOpen(true)}
+              title={currentFileName?.replace(/\.json$/i, "") ?? "Chưa mở file JSON"}
+              onClick={() => void openDriveList()}
             >
               <Icon name="save" size={15} />
-              <span>{currentFileName ?? "Chưa mở file JSON"}</span>
+              <span>{currentFileName?.replace(/\.json$/i, "") ?? "Chưa mở file JSON"}</span>
             </button>
           </div>
           <div className="sidebar-section">
-            <div className="section-title"><span>Thông số tem</span><span className="unit-tag">mm</span></div>
+            <div className="section-title"><span>Thông số tem</span></div>
             <div className="metric-grid">
               <Metric label="Số cột" value={template.cols} />
               <Metric label="Số hàng" value={template.rows} />
@@ -1451,22 +1816,40 @@ export function LabelDesigner() {
             </div>
           </div>
 
+
           <div className="sidebar-section calibration-section">
             <div className="section-title">
               <span>Hiệu chỉnh máy in</span>
-              <span className="calibration-indicator"><i /> LIVE</span>
+              {/* <span className="calibration-indicator"><i /> LIVE</span> */}
             </div>
-            <p className="section-help">Bù trừ lệch cơ học trên máy in của bạn.</p>
+            {/* <p className="section-help">Bù trừ lệch cơ học trên máy in của bạn.</p> */}
             <div className="offset-fields">
               <label>
-                <span>Offset X</span>
-                <div><input type="number" step={0.5} value={offsetX} onChange={(event) => setOffsetX(Number(event.target.value) || 0)} /><b>mm</b></div>
+                <span>Trái / Phải</span>
+                <div className="offset-stepper">
+                  <button type="button" className="offset-step-button" aria-label="Dịch tem sang trái thêm 0,5 mm" onClick={() => setOffsetX((value) => Number((value - 0.5).toFixed(2)))}>−</button>
+                  <input type="number" step={0.5} value={offsetX} aria-label="Điều chỉnh trái hoặc phải" onChange={(event) => setOffsetX(Number(event.target.value) || 0)} />
+                  <b>mm</b>
+                  <button type="button" className="offset-step-button" aria-label="Dịch tem sang phải thêm 0,5 mm" onClick={() => setOffsetX((value) => Number((value + 0.5).toFixed(2)))}>+</button>
+                </div>
+                <small className="offset-field-hint">+ sang phải · − sang trái</small>
               </label>
               <label>
-                <span>Offset Y</span>
-                <div><input type="number" step={0.5} value={offsetY} onChange={(event) => setOffsetY(Number(event.target.value) || 0)} /><b>mm</b></div>
+                <span>Trên / Dưới</span>
+                <div className="offset-stepper">
+                  <button type="button" className="offset-step-button" aria-label="Dịch tem lên trên thêm 0,5 mm" onClick={() => setOffsetY((value) => Number((value - 0.5).toFixed(2)))}>−</button>
+                  <input type="number" step={0.5} value={offsetY} aria-label="Điều chỉnh lên trên hoặc xuống dưới" onChange={(event) => setOffsetY(Number(event.target.value) || 0)} />
+                  <b>mm</b>
+                  <button type="button" className="offset-step-button" aria-label="Dịch tem xuống dưới thêm 0,5 mm" onClick={() => setOffsetY((value) => Number((value + 0.5).toFixed(2)))}>+</button>
+                </div>
+                <small className="offset-field-hint">+ xuống dưới · − lên trên</small>
               </label>
             </div>
+            {/* <p className="offset-directions">
+              <strong>Cách bù lệch:</strong> Bản in lệch lên → nhập số dương ở ô Trên / Dưới để đẩy tem xuống;
+              lệch xuống → số âm để đẩy tem lên. Bản in lệch trái → số dương ở ô Trái / Phải;
+              lệch phải → số âm.
+            </p> */}
             <button type="button" className="reset-offset" onClick={() => { setOffsetX(0); setOffsetY(0); }}>Đặt lại về 0 mm</button>
             {!templateFitsA4(template, offsetX, offsetY) && (
               <p className="validation-error">Offset hiện tại đẩy tem ra ngoài khổ A4.</p>
@@ -1481,10 +1864,10 @@ export function LabelDesigner() {
             <ToolbarButton onClick={clearAll} className="danger-action"><Icon name="trash" size={16} /> Xóa toàn bộ nội dung</ToolbarButton>
           </div> */}
 
-          <div className="sidebar-footer">
+          {/* <div className="sidebar-footer">
             <div className="local-badge"><span /> Đang lưu trên thiết bị</div>
             <span>Chỉ bạn mới xem được bản nháp này.</span>
-          </div>
+          </div> */}
         </aside>
 
         <section className="canvas-workspace" aria-label="Bản thiết kế tem">
@@ -1524,9 +1907,11 @@ export function LabelDesigner() {
               format={format}
               cellFormats={cellFormats}
               cellTextRuns={cellTextRuns}
+              cellLineAlignments={cellLineAlignments}
               selectedIndex={selectedIndex}
               calibrationMode={calibrationMode}
               selectionRestoreToken={selectionRestoreToken}
+              lineAlignmentChangeToken={lineAlignmentChangeToken}
               textSelection={textSelection}
               offsetX={offsetX}
               offsetY={offsetY}
@@ -1586,6 +1971,56 @@ export function LabelDesigner() {
         </div>
       )}
 
+      {unsavedPromptOpen && (
+        <div className="modal-backdrop no-print" role="presentation">
+          <section
+            ref={unsavedDialogRef}
+            className="unsaved-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="unsaved-dialog-title"
+            onKeyDown={containDialogFocus}
+          >
+            <div className="dialog-heading">
+              <div className="dialog-icon"><Icon name="save" size={20} /></div>
+              <div>
+                <h2 id="unsaved-dialog-title">Tem đang có thay đổi chưa cập nhật</h2>
+                <p>{currentFileName?.replace(/\.json$/i, "") ?? "Tem hiện tại"}</p>
+              </div>
+            </div>
+            <p className="unsaved-dialog-message">
+              Chọn cách xử lý trước khi mở tem khác. Bản nháp trên thiết bị vẫn được lưu riêng.
+            </p>
+            <div className="unsaved-dialog-actions">
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={busy}
+                onClick={() => setUnsavedPromptOpen(false)}
+              >
+                Ở lại tem này
+              </button>
+              <button
+                type="button"
+                className="secondary-button discard-changes-button"
+                disabled={busy}
+                onClick={() => void discardDriveChangesAndContinue()}
+              >
+                Bỏ thay đổi
+              </button>
+              <button
+                type="button"
+                className="primary-button"
+                disabled={busy || !token || !driveFolderId}
+                onClick={() => void saveDriveChangesAndContinue()}
+              >
+                Cập nhật & chọn tem khác
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+
       {driveModalOpen && (
         <div className="modal-backdrop no-print" role="presentation">
           <section
@@ -1594,31 +2029,7 @@ export function LabelDesigner() {
             role="dialog"
             aria-modal="true"
             aria-labelledby="drive-dialog-title"
-            onKeyDown={(event) => {
-              if (event.key === "Escape") {
-                event.preventDefault();
-                return;
-              }
-              if (event.key !== "Tab") return;
-              const focusable = Array.from(
-                event.currentTarget.querySelectorAll<HTMLElement>(
-                  'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])'
-                )
-              ).filter((element) => element.getClientRects().length > 0);
-              if (focusable.length === 0) {
-                event.preventDefault();
-                return;
-              }
-              const first = focusable[0];
-              const last = focusable[focusable.length - 1];
-              if (event.shiftKey && (document.activeElement === first || !event.currentTarget.contains(document.activeElement))) {
-                event.preventDefault();
-                last.focus();
-              } else if (!event.shiftKey && (document.activeElement === last || !event.currentTarget.contains(document.activeElement))) {
-                event.preventDefault();
-                first.focus();
-              }
-            }}
+            onKeyDown={containDialogFocus}
           >
             <div className="dialog-heading">
               <div className="dialog-icon"><Icon name="drive" size={20} /></div>
@@ -1628,7 +2039,7 @@ export function LabelDesigner() {
                   {token
                     ? currentFileId
                       ? driveFolderPath.map((folder) => folder.name).join(" / ")
-                      : "Chọn dự án đã đặt tên hoặc tạo dự án mới để bắt đầu chỉnh sửa."
+                      : "Chọn tem đã đặt tên hoặc tạo tem mới để bắt đầu chỉnh sửa."
                     : "Cần kết nối Drive để tiếp tục."}
                 </p>
               </div>
@@ -1638,7 +2049,6 @@ export function LabelDesigner() {
             </div>
             {!token ? (
               <div className="drive-connect-state">
-                <p>Kết nối tài khoản Google để duyệt thư mục, mở dự án hoặc tạo dự án mới.</p>
                 {!clientId ? (
                   <div className="drive-auth-error">
                     Chưa cấu hình NEXT_PUBLIC_GOOGLE_CLIENT_ID. Hãy cấu hình OAuth để tiếp tục.
@@ -1730,7 +2140,7 @@ export function LabelDesigner() {
                       }}
                     >
                       <Icon name="plus" size={14} />
-                      Dự án mới
+                      Tem mới
                     </button>
                   </div>
                 </div>
@@ -1769,7 +2179,7 @@ export function LabelDesigner() {
                       required
                       value={newProjectNameDraft}
                       onChange={(event) => setNewProjectNameDraft(event.target.value)}
-                      aria-label="Tên file dự án mới"
+                      aria-label="Tên file tem mới"
                       placeholder="Tên file mới (không cần nhập .json)"
                     />
                     <button
@@ -1797,21 +2207,35 @@ export function LabelDesigner() {
                     <div className="empty-drive">
                       <Icon name="folder" size={28} />
                       <strong>Thư mục này đang trống</strong>
-                      <span>Tạo thư mục con hoặc tạo dự án mới để bắt đầu.</span>
+                      <span>Tạo thư mục con hoặc tạo tem mới để bắt đầu.</span>
                     </div>
                   ) : driveFiles.map((entry) => {
                     const isFolder = entry.mimeType === DRIVE_FOLDER_MIME_TYPE;
+                    const displayName = isFolder ? entry.name : entry.name.replace(/\.json$/i, "");
                     return (
                       <div className={`drive-file-row${isFolder ? " drive-folder-row" : ""}`} key={entry.id}>
-                        <div className={`file-type-icon${isFolder ? " folder-type-icon" : ""}`}>
-                          {isFolder ? <Icon name="folder" size={16} /> : "JSON"}
+                        <div
+                          className={`file-type-icon${isFolder ? " folder-type-icon" : " label-type-icon"}`}
+                          title={isFolder ? "Thư mục" : "Tem nhãn"}
+                        >
+                          {isFolder ? <Icon name="folder" size={16} /> : <Icon name="label" size={18} />}
                         </div>
                         <div className="file-name-area">
-                          {renameId === entry.id ? (
-                            <form onSubmit={(event) => { event.preventDefault(); void renameFile(entry); }}>
-                              <input value={renameValue} onChange={(event) => setRenameValue(event.target.value)} autoFocus aria-label="Tên mới" />
-                            </form>
-                          ) : <strong title={entry.name}>{entry.name}</strong>}
+                          <div className="file-name-heading">
+                            {renameId === entry.id ? (
+                              <form onSubmit={(event) => { event.preventDefault(); void renameFile(entry); }}>
+                                <input value={renameValue} onChange={(event) => setRenameValue(event.target.value)} autoFocus aria-label="Tên mới" />
+                              </form>
+                            ) : <strong title={displayName}>{displayName}</strong>}
+                            {!isFolder && (
+                              <span
+                                className="file-template-badge"
+                                title={entry.templateName ? `Mẫu tem: ${entry.templateName}` : "Chưa xác định được mẫu tem"}
+                              >
+                                {entry.templateName ?? "Chưa rõ mẫu"}
+                              </span>
+                            )}
+                          </div>
                           <span>
                             {isFolder
                               ? "Thư mục"

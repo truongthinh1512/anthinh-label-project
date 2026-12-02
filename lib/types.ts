@@ -16,10 +16,12 @@ export type TextFormat = {
   fontFamily: FontFamily;
   fontSize: number;
   bold: boolean;
-  align: "left" | "center" | "right";
+  align: "left" | "center" | "right" | "justify";
   verticalAlign: "top" | "middle" | "bottom";
   lineSpacing: number;
 };
+
+export type CellLineAlignments = Record<number, Record<number, TextFormat["align"]>>;
 
 export const FONT_FAMILIES = {
   Arial: '"Arial", Helvetica, sans-serif',
@@ -50,6 +52,7 @@ export type LabelProject = {
   offsetX: number;
   offsetY: number;
   cells: string[];
+  cellLineAlignments?: CellLineAlignments;
   format: TextFormat;
   cellFormats: Record<number, TextFormat>;
   cellTextRuns?: Record<number, TextRun[]>;
@@ -64,6 +67,7 @@ export type DriveProjectFile = {
 
 export type DriveEntry = DriveProjectFile & {
   mimeType: string;
+  templateName?: string;
 };
 
 export const DEFAULT_FORMAT: TextFormat = {

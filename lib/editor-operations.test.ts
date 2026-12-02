@@ -6,8 +6,10 @@ import {
   draftStorageKey,
   formatAtTextRange,
   formatTextRunRange,
+  getSelectedLineIndices,
   isGridClipboard,
   isLocalDraftNewer,
+  reconcileLineAlignments,
   reconcileTextRuns,
   wouldDiscardGridData
 } from "./editor-operations";
@@ -115,6 +117,29 @@ describe("label editor operations", () => {
     expect(runs.map((run) => run.text).join("")).toBe("first\nnew last");
     expect(runs[0].format).toEqual({ fontFamily: "Roboto", fontSize: 20, bold: true });
     expect(runs[runs.length - 1]).toEqual({ text: "\nnew last" });
+  });
+
+  it("preserves per-line alignment when lines are inserted or removed", () => {
+    expect(
+      reconcileLineAlignments("first\nsecond\nthird", "first\nnew\nsecond\nthird", {
+        0: "center",
+        2: "right"
+      })
+    ).toEqual({ 0: "center", 3: "right" });
+
+    expect(
+      reconcileLineAlignments("first\nsecond\nthird", "first\nthird", {
+        1: "center",
+        2: "right"
+      })
+    ).toEqual({ 1: "right" });
+  });
+
+  it("maps a text selection to the lines it touches", () => {
+    expect(getSelectedLineIndices("first\nsecond\nthird", 2, 9)).toEqual([0, 1]);
+    expect(getSelectedLineIndices("first\nsecond", 7, 2)).toEqual([0, 1]);
+    expect(getSelectedLineIndices("first\nsecond", 5, 6)).toEqual([0]);
+    expect(getSelectedLineIndices("first\nsecond", 4, 4)).toEqual([]);
   });
 
   it("keeps new unformatted text inheriting its cell's format", () => {

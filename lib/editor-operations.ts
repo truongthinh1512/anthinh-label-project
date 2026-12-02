@@ -1,4 +1,4 @@
-import type { InlineTextFormat, LabelTemplate, TextRun } from "./types";
+import type { InlineTextFormat, LabelTemplate, TextFormat, TextRun } from "./types";
 
 export type PastePlan = {
   updates: Array<{ index: number; value: string }>;
@@ -10,6 +10,64 @@ export type FillHandlePlan = {
   updates: Array<{ index: number; sourceIndex: number }>;
   selectionEnd: number;
 };
+
+export function getSelectedLineIndices(text: string, start: number, end: number): number[] {
+  const from = Math.max(0, Math.min(text.length, Math.min(start, end)));
+  const to = Math.max(from, Math.min(text.length, Math.max(start, end)));
+  if (from === to) return [];
+
+  const selected = new Set<number>();
+  let lineIndex = 0;
+  for (let offset = 0; offset < text.length; offset += 1) {
+    if (offset >= from && offset < to) selected.add(lineIndex);
+    if (text[offset] === "\n") lineIndex += 1;
+  }
+  return [...selected];
+}
+
+export function reconcileLineAlignments(
+  oldValue: string,
+  newValue: string,
+  alignments: Record<number, TextFormat["align"]>
+): Record<number, TextFormat["align"]> | undefined {
+  const oldLines = oldValue.split("\n");
+  const newLines = newValue.split("\n");
+  if (oldLines.length === newLines.length) return alignments;
+
+  let prefixLength = 0;
+  while (
+    prefixLength < oldLines.length &&
+    prefixLength < newLines.length &&
+    oldLines[prefixLength] === newLines[prefixLength]
+  ) {
+    prefixLength += 1;
+  }
+  let suffixLength = 0;
+  while (
+    suffixLength < oldLines.length - prefixLength &&
+    suffixLength < newLines.length - prefixLength &&
+    oldLines[oldLines.length - suffixLength - 1] ===
+      newLines[newLines.length - suffixLength - 1]
+  ) {
+    suffixLength += 1;
+  }
+
+  const next: Record<number, TextFormat["align"]> = {};
+  Object.entries(alignments).forEach(([lineIndex, alignment]) => {
+    const oldIndex = Number(lineIndex);
+    let nextIndex: number | undefined;
+    if (oldIndex < prefixLength) {
+      nextIndex = oldIndex;
+    } else if (oldIndex >= oldLines.length - suffixLength) {
+      nextIndex = oldIndex - oldLines.length + newLines.length;
+    } else {
+      const candidate = Math.min(oldIndex, newLines.length - 1);
+      if (!(candidate in next)) nextIndex = candidate;
+    }
+    if (nextIndex !== undefined && nextIndex >= 0) next[nextIndex] = alignment;
+  });
+  return Object.keys(next).length ? next : undefined;
+}
 
 export function createFillHandlePlan(
   sourceIndices: number[],

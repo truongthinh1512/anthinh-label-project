@@ -11,17 +11,19 @@
 
 ## Kết nối Google Drive
 
-1. Trong Google Cloud Console, tạo/chọn một project, bật **Google Drive API**, sau đó cấu hình OAuth consent screen.
-2. Tạo OAuth Client ID loại **Web application**. Thêm origin của website vào **Authorized JavaScript origins**, ví dụ `http://localhost:3000` và `https://ten-du-an.vercel.app`. GIS token flow không cần redirect URI.
-3. Trong Vercel, mở **Project → Settings → Environment Variables** và thêm:
+1. Trong Google Cloud Console, tạo/chọn một project, bật **Google Drive API**, sau đó cấu hình OAuth consent screen. Trong **Data Access**, khai báo scope `https://www.googleapis.com/auth/drive`.
+2. Nếu chỉ cho một nhóm tài khoản thử nghiệm kết nối, đặt Audience là **External**, Publishing status là **Testing**, rồi thêm từng tài khoản vào **Test users** (tối đa 100). Google làm hết hạn quyền cấp sau 7 ngày trong trạng thái Testing.
+3. Tạo OAuth Client ID loại **Web application**. Thêm origin của website vào **Authorized JavaScript origins**, ví dụ `http://localhost:3000` và `https://ten-du-an.vercel.app`. GIS token flow không cần redirect URI.
+4. Trong Vercel, mở **Project → Settings → Environment Variables** và thêm:
 
    | Name | Value |
    | --- | --- |
    | `NEXT_PUBLIC_GOOGLE_CLIENT_ID` | OAuth Client ID kết thúc bằng `.apps.googleusercontent.com` |
+   | `NEXT_PUBLIC_GOOGLE_DRIVE_FOLDER_ID` | ID thư mục Drive dùng chung (tùy chọn) |
 
-4. Chọn các môi trường cần dùng (Production, Preview, Development), lưu biến và redeploy. Biến `NEXT_PUBLIC_` được đóng gói vào ứng dụng trình duyệt; chỉ đặt Client ID công khai ở đây, không đặt client secret.
+5. Chọn các môi trường cần dùng (Production, Preview, Development), lưu biến và redeploy. Biến `NEXT_PUBLIC_` được đóng gói vào ứng dụng trình duyệt; chỉ đặt Client ID và ID thư mục công khai ở đây, không đặt client secret.
 
-Khi mở trang, người dùng cần kết nối Google Drive rồi chọn dự án hoặc tạo dự án mới. Khi tạo dự án, cần nhập tên file trước; ứng dụng tự thêm đuôi `.json` và hiển thị tên file đang mở ở sidebar. Ứng dụng yêu cầu quyền `https://www.googleapis.com/auth/drive.file`, tự tạo thư mục `Tomy_Labels_Data`, và chỉ duyệt thư mục này cùng các thư mục con do ứng dụng quản lý. Người dùng có thể tạo thư mục con, mở thư mục, mở/đổi tên/xóa dự án và tạo dự án mới ngay trong thư mục đang chọn. Ứng dụng không liệt kê toàn bộ Drive. Token OAuth chỉ giữ trong bộ nhớ của tab hiện tại nên cần kết nối lại khi mở trang mới. Mỗi tài khoản Google có vùng dữ liệu riêng.
+Ứng dụng yêu cầu quyền `https://www.googleapis.com/auth/drive` để các tài khoản được chia sẻ có thể liệt kê và thao tác trên cùng thư mục. Đây là scope rộng: Google cấp quyền đọc/sửa toàn bộ Drive của tài khoản đang kết nối, dù giao diện ứng dụng được thiết kế để thao tác trong thư mục gốc đã cấu hình. Chỉ kết nối tài khoản tin cậy. Nếu cấu hình `NEXT_PUBLIC_GOOGLE_DRIVE_FOLDER_ID`, ứng dụng dùng thư mục Drive đó làm thư mục gốc chung; chủ sở hữu phải chia sẻ thư mục cho từng người dùng với quyền Editor. Nếu không cấu hình, ứng dụng tìm hoặc tạo thư mục `Tem các khổ` trong Drive của từng người dùng. Khi đổi scope, mỗi người cần kết nối lại và chấp nhận quyền mới. Scope này bị Google phân loại là restricted; việc đưa ứng dụng từ Testing sang Production có thể yêu cầu xác minh OAuth. Token chỉ giữ trong bộ nhớ của tab hiện tại nên cần kết nối lại khi mở trang mới.
 
 ## Chỉnh sửa nội dung tem
 
@@ -29,6 +31,7 @@ Khi mở trang, người dùng cần kết nối Google Drive rồi chọn dự 
 - Chọn vùng dọc rồi nhấn `Ctrl+D` để điền nội dung từ hàng đầu xuống dưới; chọn vùng ngang rồi nhấn `Ctrl+R` để điền từ cột đầu sang phải.
 - Nhấn `Enter` để xuống dòng trong cùng tem; nhấn `Ctrl+Enter` để chuyển xuống tem bên dưới. Các phím mũi tên di chuyển con trỏ trong nội dung; `Tab` chuyển sang tem kế tiếp.
 - Chọn một đoạn chữ trong tem rồi đổi phông, cỡ chữ hoặc in đậm để định dạng riêng đoạn đó. Có Roboto, Arial, Arial Narrow, Calibri, Aptos, Verdana, Tahoma, Times New Roman, Georgia và Courier New; định dạng chữ được lưu cùng dự án.
+- Trong ô có nhiều dòng, quét chọn chữ ở dòng cần chỉnh rồi dùng nút căn trái/giữa/phải/đều hai bên trên thanh công cụ; các dòng được quét sẽ đổi căn lề. Khi chỉ chọn ô, nút căn lề áp dụng đồng nhất cho toàn bộ ô.
 - Nếu đổi sang mẫu nhỏ làm mất dữ liệu/định dạng, ứng dụng sẽ hỏi xác nhận. Có thể hoàn tác thao tác hàng loạt gần nhất; mỗi dự án Drive có bản nháp cục bộ riêng.
 - Ứng dụng cảnh báo tem có thể bị cắt khi in và in nội dung cùng định dạng như trình chỉnh sửa. Nút **In trang căn chỉnh A4** tạo trang thử với hai vạch chuẩn 100 mm; in ở 100% rồi đo lại.
 

@@ -26,6 +26,9 @@ async function driveRequest<T>(
 }
 
 export async function ensureDataFolder(token: string): Promise<string> {
+  const sharedFolderId = process.env.NEXT_PUBLIC_GOOGLE_DRIVE_FOLDER_ID?.split(/[?#]/, 1)[0].trim();
+  if (sharedFolderId) return sharedFolderId;
+
   const query = encodeURIComponent(
     `name='${FOLDER_NAME}' and mimeType='application/vnd.google-apps.folder' and trashed=false`
   );
@@ -46,6 +49,22 @@ export async function ensureDataFolder(token: string): Promise<string> {
   return created.id;
 }
 
+async function loadDriveProjectTemplateName(token: string, fileId: string): Promise<string | undefined> {
+  const response = await fetch(`${DRIVE_API}/files/${encodeURIComponent(fileId)}?alt=media`, {
+    headers: { Authorization: `Bearer ${token}` }
+  });
+  if (!response.ok) {
+    throw new Error(`Không thể đọc mẫu tem (${response.status}): ${await response.text()}`);
+  }
+
+  const value: unknown = await response.json();
+  if (!value || typeof value !== "object" || !("template" in value)) return undefined;
+  const template = value.template;
+  if (!template || typeof template !== "object" || !("name" in template)) return undefined;
+  const name = template.name;
+  return typeof name === "string" && name.trim() ? name.trim() : undefined;
+}
+
 export async function listDriveEntries(token: string, folderId: string): Promise<DriveEntry[]> {
   const query = encodeURIComponent(`'${folderId}' in parents and trashed=false`);
   const entries: DriveEntry[] = [];
@@ -63,11 +82,27 @@ export async function listDriveEntries(token: string, folderId: string): Promise
     entries.push(...page.files);
     pageToken = page.nextPageToken;
   } while (pageToken);
-  return entries
+  const visibleEntries = entries
     .filter(
       (entry) =>
         entry.mimeType === FOLDER_MIME_TYPE ||
         (entry.mimeType !== FOLDER_MIME_TYPE && entry.name.toLowerCase().endsWith(".json"))
+    );
+  const projectEntries = visibleEntries.filter((entry) => entry.mimeType !== FOLDER_MIME_TYPE);
+  const templateNames = new Map<string, string | undefined>();
+  for (let index = 0; index < projectEntries.length; index += 6) {
+    const batch = projectEntries.slice(index, index + 6);
+    const names = await Promise.all(
+      batch.map(async (entry) => [entry.id, await loadDriveProjectTemplateName(token, entry.id)] as const)
+    );
+    for (const [id, name] of names) templateNames.set(id, name);
+  }
+
+  return visibleEntries
+    .map((entry) =>
+      entry.mimeType === FOLDER_MIME_TYPE
+        ? entry
+        : { ...entry, templateName: templateNames.get(entry.id) }
     )
     .sort((left, right) => {
       const leftIsFolder = left.mimeType === FOLDER_MIME_TYPE;

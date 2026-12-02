@@ -10,7 +10,7 @@ import type {
 } from "react";
 import { DEFAULT_FORMAT, FONT_FAMILIES } from "@/lib/types";
 import { createFillHandlePlan, isGridClipboard } from "@/lib/editor-operations";
-import type { LabelTemplate, TextFormat, TextRun } from "@/lib/types";
+import type { CellLineAlignments, LabelTemplate, TextFormat, TextRun } from "@/lib/types";
 
 type SheetCanvasProps = {
   template: LabelTemplate;
@@ -18,9 +18,11 @@ type SheetCanvasProps = {
   format: TextFormat;
   cellFormats: Record<number, TextFormat>;
   cellTextRuns: Record<number, TextRun[]>;
+  cellLineAlignments: CellLineAlignments;
   selectedIndex: number;
   calibrationMode: boolean;
   selectionRestoreToken: number;
+  lineAlignmentChangeToken: number;
   textSelection?: { index: number; start: number; end: number };
   offsetX: number;
   offsetY: number;
@@ -48,6 +50,22 @@ function readEditorSelection(editor: HTMLDivElement) {
     return { start: 0, end: 0 };
   }
   const offsetOf = (node: Node, offset: number) => {
+    const element = node instanceof Element ? node : node.parentElement;
+    const line = element?.closest<HTMLElement>(".label-text-line[data-line-index]");
+    if (line && editor.contains(line)) {
+      const lineIndex = Number(line.dataset.lineIndex);
+      const lines = Array.from(
+        editor.querySelectorAll<HTMLElement>(".label-text-line[data-line-index]")
+      );
+      const lineStart = lines.slice(0, lineIndex).reduce(
+        (total, previousLine) => total + (previousLine.textContent?.length ?? 0) + 1,
+        0
+      );
+      const range = document.createRange();
+      range.selectNodeContents(line);
+      range.setEnd(node, offset);
+      return lineStart + range.toString().length;
+    }
     const range = document.createRange();
     range.selectNodeContents(editor);
     range.setEnd(node, offset);
@@ -59,7 +77,62 @@ function readEditorSelection(editor: HTMLDivElement) {
   };
 }
 
+function readEditorText(editor: HTMLDivElement) {
+  const lines = Array.from(
+    editor.querySelectorAll<HTMLElement>(".label-text-line[data-line-index]")
+  );
+  return lines.length
+    ? lines.map((line) => line.textContent ?? "").join("\n")
+    : editor.textContent ?? "";
+}
+
 function restoreEditorSelection(editor: HTMLDivElement, start: number, end: number) {
+  const lines = Array.from(
+    editor.querySelectorAll<HTMLElement>(".label-text-line[data-line-index]")
+  );
+  if (lines.length) {
+    function pointInLine(line: HTMLElement, offset: number): [Node, number] {
+      const walker = document.createTreeWalker(line, NodeFilter.SHOW_TEXT);
+      const textNodes: Text[] = [];
+      let node = walker.nextNode();
+      while (node) {
+        textNodes.push(node as Text);
+        node = walker.nextNode();
+      }
+      if (!textNodes.length) return [line, 0];
+
+      let remaining = Math.max(0, offset);
+      for (const textNode of textNodes) {
+        if (remaining <= textNode.length) return [textNode, remaining];
+        remaining -= textNode.length;
+      }
+      const last = textNodes[textNodes.length - 1];
+      return [last, last.length];
+    }
+
+    function pointAt(offset: number): [Node, number] {
+      let remaining = Math.max(0, offset);
+      for (let index = 0; index < lines.length; index += 1) {
+        const lineLength = lines[index].textContent?.length ?? 0;
+        if (remaining <= lineLength) return pointInLine(lines[index], remaining);
+        remaining -= lineLength;
+        if (index < lines.length - 1) remaining -= 1;
+      }
+      const last = lines[lines.length - 1];
+      return pointInLine(last, last.textContent?.length ?? 0);
+    }
+
+    const range = document.createRange();
+    const [startNode, startOffset] = pointAt(Math.min(start, end));
+    const [endNode, endOffset] = pointAt(Math.max(start, end));
+    range.setStart(startNode, startOffset);
+    range.setEnd(endNode, endOffset);
+    const selection = window.getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+    return;
+  }
+
   const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
   const textNodes: Text[] = [];
   let node = walker.nextNode();
@@ -136,6 +209,62 @@ function renderTextRunsHtml(
   }).join("");
 }
 
+function sliceTextRuns(runs: TextRun[], start: number, end: number) {
+  let position = 0;
+  const sliced: TextRun[] = [];
+  runs.forEach((run) => {
+    const runStart = position;
+    const runEnd = runStart + run.text.length;
+    const overlapStart = Math.max(start, runStart);
+    const overlapEnd = Math.min(end, runEnd);
+    if (overlapStart < overlapEnd) {
+      sliced.push({
+        ...run,
+        text: run.text.slice(overlapStart - runStart, overlapEnd - runStart)
+      });
+    }
+    position = runEnd;
+  });
+  return sliced;
+}
+
+function renderAlignedTextRunsHtml(
+  runs: TextRun[],
+  cellFormat: TextFormat,
+  lineAlignments: Record<number, TextFormat["align"]>,
+  selectionRange?: [number, number]
+) {
+  const text = runs.map((run) => run.text).join("");
+  const lineRanges: Array<[number, number]> = [];
+  let lineStart = 0;
+  for (let index = 0; index <= text.length; index += 1) {
+    if (index === text.length || text[index] === "\n") {
+      lineRanges.push([lineStart, index]);
+      lineStart = index + 1;
+    }
+  }
+  const lines = lineRanges.map(([start, end], lineIndex) => {
+    const localSelection = selectionRange
+      ? [
+          Math.max(0, selectionRange[0] - start),
+          Math.min(end - start, selectionRange[1] - start)
+        ] as [number, number]
+      : undefined;
+    const selectedRange = localSelection && localSelection[0] < localSelection[1]
+      ? localSelection
+      : undefined;
+    const content = renderTextRunsHtml(
+      sliceTextRuns(runs, start, end),
+      cellFormat,
+      selectedRange
+    );
+    const alignment = lineAlignments[lineIndex] ?? cellFormat.align;
+    const textAlignLast = alignment === "justify" ? "justify" : "auto";
+    return `<div class="label-text-line" data-line-index="${lineIndex}" style="text-align:${alignment};text-align-last:${textAlignLast}">${content || "<br>"}</div>`;
+  });
+  return `<div class="label-text-lines">${lines.join("")}</div>`;
+}
+
 function getGridSelectionIndices(anchor: number, end: number, columns: number) {
   const anchorRow = Math.floor(anchor / columns);
   const anchorColumn = anchor % columns;
@@ -167,9 +296,11 @@ export function SheetCanvas({
   format,
   cellFormats,
   cellTextRuns,
+  cellLineAlignments,
   selectedIndex,
   calibrationMode,
   selectionRestoreToken,
+  lineAlignmentChangeToken,
   textSelection,
   offsetX,
   offsetY,
@@ -203,6 +334,7 @@ export function SheetCanvas({
   } | undefined>(undefined);
   const previewDestination = useRef<number | null>(null);
   const restoredSelectionToken = useRef(0);
+  const lastLineAlignmentChangeToken = useRef(lineAlignmentChangeToken);
   const [selectionAnchor, setSelectionAnchor] = useState(selectedIndex);
   const [selectionEnd, setSelectionEnd] = useState(selectedIndex);
   const [editingIndex, setEditingIndex] = useState<number>();
@@ -223,6 +355,12 @@ export function SheetCanvas({
   }, [template.id, template.cols, template.rows, onCellSelectionChange, onSelect]);
 
   useEffect(() => {
+    if (lastLineAlignmentChangeToken.current === lineAlignmentChangeToken) return;
+    lastLineAlignmentChangeToken.current = lineAlignmentChangeToken;
+    setEditingIndex(undefined);
+  }, [lineAlignmentChangeToken]);
+
+  useEffect(() => {
     const frame = window.requestAnimationFrame(() => {
       const overflowing = previews.current.flatMap((element, index) =>
         element &&
@@ -234,7 +372,7 @@ export function SheetCanvas({
       onOverflowChange(overflowing);
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [cells, cellFormats, cellTextRuns, format, onOverflowChange, template]);
+  }, [cells, cellFormats, cellTextRuns, cellLineAlignments, format, onOverflowChange, template]);
 
   useLayoutEffect(() => {
     const click = pendingEditClick.current;
@@ -588,6 +726,20 @@ export function SheetCanvas({
     width: "210mm",
     height: "297mm"
   } satisfies CSSProperties;
+  const baseLeft = template.marginLeft;
+  const baseTop = template.marginTop;
+  const horizontalGuideStyle: CSSProperties = {
+    left: `${Math.min(baseLeft, baseLeft + offsetX)}mm`,
+    top: `${baseTop}mm`,
+    width: `${Math.abs(offsetX)}mm`
+  };
+  const verticalGuideStyle: CSSProperties = {
+    left: `${baseLeft + offsetX}mm`,
+    top: `${Math.min(baseTop, baseTop + offsetY)}mm`,
+    height: `${Math.abs(offsetY)}mm`
+  };
+  const offsetDistance = (value: number) =>
+    Math.abs(value).toLocaleString("vi-VN", { maximumFractionDigits: 2 });
 
   return (
     <div className="sheet-stage" style={stageStyle}>
@@ -608,6 +760,24 @@ export function SheetCanvas({
           <div className="calibration-corner bottom-left" />
           <div className="calibration-corner bottom-right" />
         </div>
+        {!calibrationMode && (offsetX !== 0 || offsetY !== 0) && (
+          <div className="offset-preview-guides no-print" aria-hidden="true">
+            {offsetX !== 0 && (
+              <div className="offset-guide-line offset-guide-horizontal" style={horizontalGuideStyle}>
+                <span className="offset-guide-label">
+                  {offsetDistance(offsetX)} mm {offsetX > 0 ? "sang phải" : "sang trái"}
+                </span>
+              </div>
+            )}
+            {offsetY !== 0 && (
+              <div className="offset-guide-line offset-guide-vertical" style={verticalGuideStyle}>
+                <span className="offset-guide-label">
+                  {offsetDistance(offsetY)} mm {offsetY > 0 ? "xuống dưới" : "lên trên"}
+                </span>
+              </div>
+            )}
+          </div>
+        )}
         <div className="label-grid" style={gridStyle}>
           {cells.map((value, index) => {
             const cellFormat = cellFormats[index] ?? format;
@@ -634,6 +804,7 @@ export function SheetCanvas({
               fontSize: `${cellFormat.fontSize}pt`,
               fontWeight: cellFormat.bold ? 700 : 400,
               textAlign: cellFormat.align,
+              textAlignLast: cellFormat.align === "justify" ? "justify" : "auto",
               lineHeight: cellFormat.lineSpacing,
               fontFamily: FONT_FAMILIES[cellFormat.fontFamily ?? DEFAULT_FORMAT.fontFamily]
             } satisfies CSSProperties;
@@ -670,6 +841,8 @@ export function SheetCanvas({
                   if (!startedInEdit) {
                     event.preventDefault();
                     setEditingIndex(undefined);
+                    setShowTextSelection(false);
+                    onTextSelection(index, 0, 0);
                   }
                   selectCell(index, event.shiftKey);
                 }}
@@ -694,9 +867,6 @@ export function SheetCanvas({
                   tabIndex={selectedIndex === index ? 0 : -1}
                   role="textbox"
                   style={previewStyle}
-                  dangerouslySetInnerHTML={{
-                    __html: `<div>${renderTextRunsHtml(textRuns, cellFormat, highlightRange)}</div>`
-                  }}
                   onFocus={(event) => {
                     onSelect(index);
                     if (editingIndex !== index) {
@@ -709,7 +879,7 @@ export function SheetCanvas({
                   onBlur={() => setShowTextSelection(true)}
                   onInput={(event) => {
                     const editor = event.currentTarget;
-                    const value = editor.textContent ?? "";
+                    const value = readEditorText(editor);
                     const selection = readEditorSelection(editor);
                     const caret = Math.min(selection.start, selection.end);
                     pendingSelection.current = { index, start: caret, end: caret };
@@ -725,9 +895,21 @@ export function SheetCanvas({
                   onPaste={(event) => handlePaste(event, index)}
                   onDrop={(event) => {
                     event.preventDefault();
-                    insertText(index, event.dataTransfer.getData("text/plain"));
+                    const text = event.dataTransfer.getData("text/plain");
+                    insertText(index, text);
                   }}
                   spellCheck={false}
+                  dangerouslySetInnerHTML={{
+                    __html:
+                      cellLineAlignments[index]
+                        ? renderAlignedTextRunsHtml(
+                          textRuns,
+                          cellFormat,
+                          cellLineAlignments[index],
+                          editingIndex !== index ? highlightRange : undefined
+                        )
+                        : `<div>${renderTextRunsHtml(textRuns, cellFormat, highlightRange)}</div>`
+                  }}
                 />
                 {index === fillHandleIndex && (
                   <button
