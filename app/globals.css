@@ -2075,4 +2075,9 @@ kbd {
   .print-only {
     display: none !important;
   }
+
+  .sheet-page.tem-thung-print-borders .label-cell {
+    border: 0.5mm solid #000 !important;
+    box-shadow: none !important;
+  }
 }

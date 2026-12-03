@@ -777,7 +777,7 @@ export function SheetCanvas({
 
   return (
     <div className="sheet-stage" style={stageStyle}>
-      <div className={`sheet-page${calibrationMode ? " is-calibration" : ""}`}>
+      <div className={`sheet-page${calibrationMode ? " is-calibration" : ""}${template.id === "tem-thung" ? " tem-thung-print-borders" : ""}`}>
         <div className="calibration-sheet" aria-hidden="true">
           <strong>Tomy Studio — A4 printer calibration</strong>
           <p>Print at 100% / Actual size with headers and footers disabled.</p>
