@@ -1968,7 +1968,7 @@ kbd {
     margin: 0 !important;
     padding: 0 !important;
     overflow: hidden !important;
-    background: transparent !important;
+    background: #fff !important;
   }
 
   body {
@@ -1993,12 +1993,13 @@ kbd {
     overflow: hidden !important;
     padding: 0 !important;
     border: 0 !important;
+    background: #fff !important;
+    background-image: none !important;
+    box-shadow: none !important;
   }
 
   .app-shell {
     zoom: 1 !important;
-    background: transparent !important;
-    box-shadow: none !important;
   }
 
   .workspace {
@@ -2015,7 +2016,8 @@ kbd {
     page-break-inside: avoid !important;
     break-inside: avoid-page !important;
     overflow: hidden !important;
-    background: transparent !important;
+    background: #fff !important;
+    background-image: none !important;
     box-shadow: none !important;
   }
 
@@ -2050,9 +2052,13 @@ kbd {
   }
 
   .label-cell,
-  .label-cell.is-selected {
+  .label-cell.is-selected,
+  .label-cell.is-range-selected,
+  .label-cell.is-fill-source,
+  .label-cell.is-fill-preview {
     background: transparent !important;
     box-shadow: none !important;
+    outline: none !important;
   }
 
   .label-editor {

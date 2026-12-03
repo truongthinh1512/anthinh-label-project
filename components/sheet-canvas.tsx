@@ -339,6 +339,7 @@ export function SheetCanvas({
   const [selectionEnd, setSelectionEnd] = useState(selectedIndex);
   const [editingIndex, setEditingIndex] = useState<number>();
   const [showTextSelection, setShowTextSelection] = useState(false);
+  const [selectionCancelled, setSelectionCancelled] = useState(false);
   const [fillPreview, setFillPreview] = useState<{
     sourceIndices: number[];
     targetIndices: number[];
@@ -348,6 +349,7 @@ export function SheetCanvas({
     setSelectionAnchor(0);
     setSelectionEnd(0);
     setEditingIndex(undefined);
+    setSelectionCancelled(false);
     lastClickedCell.current = undefined;
     pendingEditClick.current = undefined;
     onCellSelectionChange([0]);
@@ -435,8 +437,13 @@ export function SheetCanvas({
   const selectionIndices = useMemo(() => {
     return getGridSelectionIndices(selectionAnchor, selectionEnd, template.cols);
   }, [selectionAnchor, selectionEnd, template.cols]);
-  const selectionSet = useMemo(() => new Set(selectionIndices), [selectionIndices]);
-  const fillHandleIndex = selectionIndices[selectionIndices.length - 1];
+  const selectionSet = useMemo(
+    () => new Set(selectionCancelled ? [] : selectionIndices),
+    [selectionCancelled, selectionIndices]
+  );
+  const fillHandleIndex = selectionCancelled
+    ? undefined
+    : selectionIndices[selectionIndices.length - 1];
   const fillPreviewSourceSet = useMemo(
     () => new Set(fillPreview?.sourceIndices ?? []),
     [fillPreview]
@@ -447,6 +454,7 @@ export function SheetCanvas({
   );
 
   function updateCellSelection(anchor: number, index: number) {
+    setSelectionCancelled(false);
     setSelectionAnchor(anchor);
     setSelectionEnd(index);
     onCellSelectionChange(getGridSelectionIndices(anchor, index, template.cols));
@@ -615,6 +623,7 @@ export function SheetCanvas({
     editor: HTMLDivElement,
     clearPersistentHighlight = false
   ) {
+    setSelectionCancelled(false);
     const selection = readEditorSelection(editor);
     onTextSelection(index, selection.start, selection.end);
     if (clearPersistentHighlight && showTextSelection) {
@@ -740,6 +749,31 @@ export function SheetCanvas({
   };
   const offsetDistance = (value: number) =>
     Math.abs(value).toLocaleString("vi-VN", { maximumFractionDigits: 2 });
+
+  useEffect(() => {
+    const cancelSelectionOutsidePage = (event: PointerEvent) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+
+      if (target.closest(".sheet-page")) return;
+      if (target.closest(".topbar, .settings-sidebar, .canvas-toolbar, .no-print, button, input, select, textarea, [role='dialog']")) return;
+      if (target.closest(".label-cell")) return;
+
+      setEditingIndex(undefined);
+      setShowTextSelection(false);
+      setSelectionCancelled(true);
+      setFillPreview(undefined);
+      lastClickedCell.current = undefined;
+      pendingEditClick.current = undefined;
+      cellRangeDrag.current = undefined;
+      window.getSelection()?.removeAllRanges();
+      onCellSelectionChange([]);
+      onTextSelection(selectedIndex, 0, 0);
+    };
+
+    document.addEventListener("pointerdown", cancelSelectionOutsidePage);
+    return () => document.removeEventListener("pointerdown", cancelSelectionOutsidePage);
+  }, [selectedIndex, onCellSelectionChange, onTextSelection]);
 
   return (
     <div className="sheet-stage" style={stageStyle}>
