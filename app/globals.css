@@ -1359,10 +1359,9 @@ kbd {
 
 .drive-dialog {
   display: flex;
-  width: min(660px, 100%);
-  height: 50vh;
+  width: min(920px, calc(100vw - 32px));
+  height: min(680px, 72vh);
   max-height: 50vh;
-  min-height: 0;
   flex-direction: column;
   overflow: hidden;
   border: 1px solid #d4ddea;
@@ -1556,7 +1555,7 @@ kbd {
   display: grid;
   min-height: 0;
   flex: 1 1 0;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1fr);
   align-content: start;
   gap: 8px;
   overflow: auto;
@@ -1569,7 +1568,7 @@ kbd {
 
 .drive-file-row {
   display: flex;
-  min-height: 62px;
+  min-height: 76px;
   align-items: center;
   gap: 9px;
   border: 1px solid #cbd5e1;
@@ -1630,9 +1629,11 @@ kbd {
 .file-name-area strong {
   overflow: hidden;
   color: #36475d;
-  font-size: 11px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  font-size: 16px;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+  text-overflow: clip;
+  white-space: normal;
 }
 
 .file-name-heading strong {
