@@ -1,14 +1,21 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ChangeEvent, KeyboardEvent as ReactKeyboardEvent } from "react";
 import Image from "next/image";
 import { SheetCanvas } from "./sheet-canvas";
 import {
   createDriveFolder,
+  getDriveProjectMetadata,
   deleteDriveProject,
   ensureDataFolder,
   ensureJsonExtension,
+  folderHasChildren,
+  filterDriveEntries,
+  driveNameExists,
+  duplicateProjectName,
+  duplicateProjectSnapshot,
+  visibleDriveName,
   isLabelProject,
   listDriveEntries,
   loadDriveProject,
@@ -53,7 +60,11 @@ type Notice = { kind: "success" | "error" | "info" | "warning"; message: string 
 type DriveFolderCrumb = { id: string; name: string };
 type FormatControl = keyof TextFormat;
 type TextSelection = { index: number; start: number; end: number };
+type RichCell = { row: number; col: number; index: number; text: string; format: TextFormat; runs?: TextRun[]; alignments?: Record<number, TextFormat["align"]> };
+type RichClipboard = { marker: string; cells: RichCell[]; source: string; cut: boolean; sourceTemplate: string };
 type UndoSnapshot = {
+  offsetX: number;
+  offsetY: number;
   template: LabelTemplate;
   cells: string[];
   format: TextFormat;
@@ -93,8 +104,14 @@ function validFormat(value: unknown): value is TextFormat {
       ["top", "middle", "bottom"].includes(format.verticalAlign)) &&
     typeof format.lineSpacing === "number" &&
     format.lineSpacing >= 0.7 &&
-    format.lineSpacing <= 3
+    format.lineSpacing <= 3 &&
+    (format.verticalScale === undefined || validScale(format.verticalScale)) &&
+    (format.lineScales === undefined || (format.lineScales !== null && typeof format.lineScales === "object" && !Array.isArray(format.lineScales) && Object.entries(format.lineScales).every(([k,v]) => Number.isInteger(Number(k)) && Number(k) >= 0 && validScale(v))))
   );
+}
+
+function validScale(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 50 && value <= 300;
 }
 
 function normalizeFormat(value: TextFormat): TextFormat {
@@ -210,7 +227,8 @@ function isValidProject(value: unknown): value is LabelProject {
         Number.isInteger(Number(index)) &&
         Number(index) >= 0 &&
         Number(index) < value.cells.length &&
-        validFormat(cellFormat)
+        validFormat(cellFormat) &&
+        Object.keys(cellFormat.lineScales ?? {}).every(line => Number(line) < value.cells[Number(index)].split("\n").length)
     ) &&
     validTextRuns(textRuns, value.cells.length) &&
     (value.cellLineAlignments === undefined ||
@@ -297,7 +315,18 @@ export function LabelDesigner() {
   const driveDialogRef = useRef<HTMLElement>(null);
   const unsavedDialogRef = useRef<HTMLElement>(null);
   const savedDriveProjectRef = useRef<LabelProject | undefined>(undefined);
-  const [undoSnapshot, setUndoSnapshot] = useState<UndoSnapshot>();
+  const history = useRef<{ past: UndoSnapshot[]; future: UndoSnapshot[]; present?: UndoSnapshot; identity?: string; group?: number; groupAt?: number; restoring?: boolean }>({ past: [], future: [] });
+  const typingGroup = useRef<number | undefined>(undefined);
+  const [historyEpoch, setHistoryEpoch] = useState(0);
+  const [historyCounts, setHistoryCounts] = useState({ undo: 0, redo: 0 });
+  const [canvasReset, setCanvasReset] = useState(0);
+  const [editingCell, setEditingCell] = useState<number>();
+  const [saveStatus, setSaveStatus] = useState("");
+  const richClipboard = useRef<RichClipboard | undefined>(undefined);
+  const saveFlight = useRef<Promise<boolean> | null>(null);
+  const conflictBlocked = useRef(false);
+  const retryAfter = useRef(0);
+  const localDraftOK = useRef(true);
   const [overflowIndices, setOverflowIndices] = useState<number[]>([]);
   const [calibrationMode, setCalibrationMode] = useState(false);
   const [offsetX, setOffsetX] = useState(0);
@@ -313,6 +342,11 @@ export function LabelDesigner() {
   const [googleReady, setGoogleReady] = useState(false);
   const [token, setToken] = useState<string>();
   const [driveFiles, setDriveFiles] = useState<DriveEntry[]>([]);
+  const [driveSearch, setDriveSearch] = useState("");
+  const filteredDriveFiles = useMemo(() => filterDriveEntries(driveFiles, driveSearch), [driveFiles, driveSearch]);
+  const [duplicateSource, setDuplicateSource] = useState<DriveEntry>();
+  const [duplicateName, setDuplicateName] = useState("");
+  const driveActionLock = useRef(false);
   const [driveFolderId, setDriveFolderId] = useState<string>();
   const [driveFolderPath, setDriveFolderPath] = useState<DriveFolderCrumb[]>([]);
   const [driveModalOpen, setDriveModalOpen] = useState(true);
@@ -362,6 +396,32 @@ export function LabelDesigner() {
   const hasUnsavedDriveChanges = Boolean(
     currentFileId && savedDriveSnapshot !== currentProjectSnapshot
   );
+  const historyDocument = useMemo<UndoSnapshot>(() => ({ template, cells, format, cellFormats, cellTextRuns, cellLineAlignments, offsetX, offsetY }), [template, cells, format, cellFormats, cellTextRuns, cellLineAlignments, offsetX, offsetY]);
+  useLayoutEffect(() => {
+    if (!hydrated) return;
+    const h = history.current;
+    const identity = `${currentFileId ?? "local"}:${historyEpoch}`;
+    if (h.identity !== identity || !h.present) {
+      history.current = { past: [], future: [], present: historyDocument, identity };
+      setHistoryCounts({ undo: 0, redo: 0 });
+    } else if (h.restoring) {
+      h.present = historyDocument;
+      h.restoring = false;
+    } else if (JSON.stringify(h.present) !== JSON.stringify(historyDocument)) {
+      const group = typingGroup.current;
+      const now = Date.now();
+      if (group === undefined || h.group !== group || now - (h.groupAt ?? 0) > 800) {
+        h.past.push(h.present);
+        if (h.past.length > 100) h.past.shift();
+      }
+      h.present = historyDocument;
+      h.future = [];
+      h.group = group;
+      h.groupAt = now;
+      setHistoryCounts({ undo: h.past.length, redo: 0 });
+    }
+    typingGroup.current = undefined;
+  }, [historyDocument, currentFileId, historyEpoch, hydrated]);
   const baseSelectedFormat = normalizeFormat(cellFormats[selectedIndex] ?? format);
   const activeTextSelection = textSelection?.index === selectedIndex ? textSelection : undefined;
   const activeLineIndices =
@@ -429,9 +489,21 @@ export function LabelDesigner() {
     [template]
   );
 
+  function resetDriveBrowserInputs() {
+    setDriveSearch("");
+    setRenameId(undefined);
+    setDuplicateSource(undefined);
+    setDuplicateName("");
+    setFolderCreatorOpen(false);
+    setProjectCreatorOpen(false);
+    setFolderNameDraft("");
+    setNewProjectNameDraft("");
+  }
+
   function reportDriveError(error: unknown, fallback: string) {
     const message = error instanceof Error ? error.message : fallback;
     if (message.includes("(401)")) {
+      resetDriveBrowserInputs();
       setToken(undefined);
       setDriveFolderId(undefined);
       setDriveFolderPath([]);
@@ -544,11 +616,12 @@ export function LabelDesigner() {
     }
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!hydrated) return;
-    if (currentFileId && !hasUnsavedDriveChanges) {
+    if (currentFileId && !hasUnsavedDriveChanges && saveStatus !== "Đang lưu lên Google Drive...") {
       try {
         window.localStorage.removeItem(draftKey);
+        window.localStorage.removeItem(`${draftKey}:base`);
       } catch (error) {
         setNotice({
           kind: "error",
@@ -573,7 +646,10 @@ export function LabelDesigner() {
     };
     try {
       window.localStorage.setItem(draftKey, JSON.stringify(draft));
+      if (currentFileId && savedDriveSnapshot && !conflictBlocked.current) window.localStorage.setItem(`${draftKey}:base`, savedDriveSnapshot);
+      localDraftOK.current = true;
     } catch (error) {
+      localDraftOK.current = false;
       setNotice({
         kind: "error",
         message: `Không thể lưu bản nháp cục bộ: ${error instanceof Error ? error.message : "bộ nhớ trình duyệt không khả dụng"
@@ -593,12 +669,16 @@ export function LabelDesigner() {
     format,
     cellFormats,
     cellTextRuns,
-    draftKey
+    draftKey,
+    savedDriveSnapshot,
+    saveStatus
   ]);
 
   const setCell = useCallback((index: number, value: string, selectionStart: number) => {
     if (index < 0 || index >= cells.length) return;
     const oldValue = cells[index] ?? "";
+    if (oldValue === value) return;
+    typingGroup.current = index;
     const nextRuns = reconcileTextRuns(
       cellTextRuns[index],
       oldValue,
@@ -626,7 +706,14 @@ export function LabelDesigner() {
       else delete next[index];
       return next;
     });
-    setUndoSnapshot(undefined);
+    setCellFormats(previous => {
+      const current = previous[index];
+      if (!current?.lineScales) return previous;
+      const next = { ...current };
+      const reconciled = value ? reconcileLineAlignments(oldValue, value, current.lineScales) : undefined;
+      if (reconciled) next.lineScales = reconciled; else delete next.lineScales;
+      return { ...previous, [index]: next };
+    });
   }, [cells, cellTextRuns, cellFormats, format]);
 
   function setCellLineAlignment(
@@ -645,31 +732,35 @@ export function LabelDesigner() {
       return next;
     });
     setLineAlignmentChangeToken((current) => current + 1);
-    setUndoSnapshot(undefined);
+    typingGroup.current = undefined;
   }
 
-  function rememberBulkEdit() {
-    setUndoSnapshot({
-      template,
-      cells,
-      format,
-      cellFormats,
-      cellTextRuns,
-      cellLineAlignments
-    });
-  }
+  function rememberBulkEdit() { typingGroup.current = undefined; }
 
-  function undoBulkEdit() {
-    if (!undoSnapshot) return;
-    setTemplate(undoSnapshot.template);
-    setCells(undoSnapshot.cells);
-    setFormat(undoSnapshot.format);
-    setCellFormats(undoSnapshot.cellFormats);
-    setCellTextRuns(undoSnapshot.cellTextRuns);
-    setCellLineAlignments(undoSnapshot.cellLineAlignments);
-    setUndoSnapshot(undefined);
+  function stepHistory(redo = false) {
+    const h = history.current;
+    const source = redo ? h.future : h.past;
+    const target = source.pop();
+    if (!target || !h.present) return;
+    (redo ? h.past : h.future).push(h.present);
+    h.present = target;
+    h.restoring = true;
+    h.group = undefined;
+    setTemplate(target.template);
+    setCells(target.cells);
+    setFormat(target.format);
+    setCellFormats(target.cellFormats);
+    setCellTextRuns(target.cellTextRuns);
+    setCellLineAlignments(target.cellLineAlignments);
+    setOffsetX(target.offsetX);
+    setOffsetY(target.offsetY);
     setSelectedIndex(0);
-    setNotice({ kind: "success", message: "Đã hoàn tác thao tác hàng loạt gần nhất." });
+    setSelectedCellIndices([0]);
+    setTextSelection(undefined);
+    setEditingCell(undefined);
+    setHistoryCounts({ undo: h.past.length, redo: h.future.length });
+    setCanvasReset(n => n + 1);
+    requestAnimationFrame(() => document.querySelector<HTMLElement>('.label-cell[data-cell-index="0"] .label-editor')?.focus());
   }
 
   function printCalibrationSheet() {
@@ -773,6 +864,9 @@ export function LabelDesigner() {
   }
 
   function updateFormat<K extends FormatControl>(key: K, value: TextFormat[K]) {
+    if (!selectedCellIndices.length) return;
+    if (editingCell === selectedIndex && !activeTextSelection && ["fontFamily", "fontSize", "bold", "align"].includes(key)) return;
+    typingGroup.current = undefined;
     if (key === "align" && activeLineIndices.length > 0) {
       setCellLineAlignment(selectedIndex, activeLineIndices, value as TextFormat["align"]);
       return;
@@ -799,7 +893,7 @@ export function LabelDesigner() {
         )
       }));
       setSelectionRestoreToken((current) => current + 1);
-      setUndoSnapshot(undefined);
+      typingGroup.current = undefined;
       return;
     }
     const targetIndices = selectedCellIndices.length > 1
@@ -848,7 +942,32 @@ export function LabelDesigner() {
       });
     }
     setSelectionRestoreToken((current) => current + 1);
-    setUndoSnapshot(undefined);
+    typingGroup.current = undefined;
+  }
+
+  const scaleLines = editingCell === selectedIndex && activeTextSelection
+    ? (activeLineIndices.length ? activeLineIndices : [(cells[selectedIndex] ?? "").slice(0, activeTextSelection.start).split("\n").length - 1]) : [];
+  const scaleValues = scaleLines.length ? scaleLines.map(i => baseSelectedFormat.lineScales?.[i] ?? baseSelectedFormat.verticalScale ?? 100)
+    : selectedCellIndices.flatMap(i => { const f = cellFormats[i] ?? format; return (cells[i] ?? "").split("\n").map((_,j) => f.lineScales?.[j] ?? f.verticalScale ?? 100); });
+  const selectedScale = scaleValues.length && scaleValues.every(v => v === scaleValues[0]) ? String(scaleValues[0]) : "";
+  function applyVerticalScale(value: number) {
+    if (!validScale(value) || !selectedCellIndices.length || (editingCell === selectedIndex && !activeTextSelection)) return;
+    rememberBulkEdit();
+    setCellFormats(previous => {
+      const next = { ...previous };
+      if (scaleLines.length) {
+        const current = normalizeFormat(previous[selectedIndex] ?? format);
+        const lineScales = { ...current.lineScales };
+        scaleLines.forEach(line => { lineScales[line] = value; });
+        next[selectedIndex] = { ...current, lineScales };
+      } else selectedCellIndices.forEach(index => {
+        const current = normalizeFormat(previous[index] ?? format);
+        delete current.lineScales;
+        next[index] = { ...current, verticalScale: value };
+      });
+      return next;
+    });
+    setSelectionRestoreToken(n => n + 1);
   }
 
   function changeFontSizeDraft(value: string) {
@@ -866,6 +985,8 @@ export function LabelDesigner() {
   }
 
   function adjustFontSize(amount: number) {
+    if (!selectedCellIndices.length || (editingCell === selectedIndex && !activeTextSelection)) return;
+    typingGroup.current = undefined;
     const adjust = (current: number) =>
       Math.min(72, Math.max(4, Math.round((current + amount) * 100) / 100));
     const value = adjust(selectedFormat.fontSize);
@@ -925,7 +1046,7 @@ export function LabelDesigner() {
     }
 
     setSelectionRestoreToken((current) => current + 1);
-    setUndoSnapshot(undefined);
+    typingGroup.current = undefined;
   }
 
   function changeLineSpacingDraft(value: string) {
@@ -999,23 +1120,11 @@ export function LabelDesigner() {
     const nextFormats = { ...cellFormats };
     const nextRuns = { ...cellTextRuns };
     const nextLineAlignments = { ...cellLineAlignments };
-    nextCells.forEach((cell, index) => {
-      if (cell.trim()) {
-        previousIndex = index;
-      } else {
-        if (cellFormats[previousIndex]) nextFormats[index] = cellFormats[previousIndex];
-        if (cellTextRuns[previousIndex]) nextRuns[index] = cellTextRuns[previousIndex];
-      }
-    });
-    previousIndex = -1;
     cells.forEach((cell, index) => {
-      if (cell.trim()) {
-        previousIndex = index;
-      } else if (previousIndex >= 0 && cellLineAlignments[previousIndex]) {
-        nextLineAlignments[index] = cellLineAlignments[previousIndex];
-      } else {
-        delete nextLineAlignments[index];
-      }
+      if (cell.trim()) { previousIndex = index; return; }
+      if (cellFormats[previousIndex]) nextFormats[index] = cellFormats[previousIndex]; else delete nextFormats[index];
+      if (cellTextRuns[previousIndex]) nextRuns[index] = cellTextRuns[previousIndex]; else delete nextRuns[index];
+      if (cellLineAlignments[previousIndex]) nextLineAlignments[index] = cellLineAlignments[previousIndex]; else delete nextLineAlignments[index];
     });
     setCellFormats(nextFormats);
     setCellTextRuns(nextRuns);
@@ -1033,8 +1142,69 @@ export function LabelDesigner() {
     setNotice({ kind: "success", message: "Đã xóa nội dung toàn bộ trang." });
   }
 
+  function captureCell(index: number, row: number, col: number): RichCell {
+    return { index, row, col, text: cells[index] ?? "", format: normalizeFormat(cellFormats[index] ?? format), runs: cellTextRuns[index], alignments: cellLineAlignments[index] };
+  }
+
+  function copyCells(indices: number[], cut: boolean) {
+    const valid = [...new Set(indices)].filter(i => i >= 0 && i < cells.length);
+    if (!valid.length) return "";
+    const top = Math.min(...valid.map(i => Math.floor(i / template.cols)));
+    const left = Math.min(...valid.map(i => i % template.cols));
+    const marker = crypto.randomUUID();
+    richClipboard.current = structuredClone({ marker, cells: valid.map(i => captureCell(i, Math.floor(i / template.cols) - top, i % template.cols - left)), source: currentFileId ?? "local", cut, sourceTemplate: JSON.stringify(template) });
+    return marker;
+  }
+
+  function clearSelectedCells(indices: number[], reset: boolean) {
+    rememberBulkEdit();
+    const next = [...cells], formats = {...cellFormats}, runs = {...cellTextRuns}, alignments = {...cellLineAlignments};
+    indices.forEach(i => {
+      if (i < 0 || i >= next.length) return;
+      next[i] = ""; delete runs[i]; delete alignments[i];
+      if (reset) delete formats[i];
+      else if (formats[i]?.lineScales) { const f = {...formats[i]}; delete f.lineScales; formats[i] = f; }
+    });
+    setCells(next); setCellFormats(formats); setCellTextRuns(runs); setCellLineAlignments(alignments);
+  }
+
+  function pasteRichCells(marker: string | undefined, start: number, contentOnly: boolean): boolean {
+    const clip = richClipboard.current;
+    if (!clip || (marker !== undefined && clip.marker !== marker)) return false;
+    const top = Math.floor(start / template.cols), left = start % template.cols;
+    const targets = clip.cells.map(c => ({ ...c, target: (top + c.row) * template.cols + left + c.col }));
+    if (start < 0 || start >= cells.length || clip.cells.some(c => top+c.row >= template.rows || left+c.col >= template.cols)) {
+      setNotice({kind:"warning", message:"Vùng tem sao chép không vừa lưới. Chưa thay đổi dữ liệu."}); return true;
+    }
+    const cut = clip.cut && clip.source === (currentFileId ?? "local") && !contentOnly;
+    if (cut && (clip.sourceTemplate !== JSON.stringify(template) || clip.cells.some(c => JSON.stringify(c) !== JSON.stringify(captureCell(c.index,c.row,c.col))))) {
+      richClipboard.current = {...clip, cut:false};
+      setNotice({kind:"warning", message:"Tem nguồn đã thay đổi. Đã hủy thao tác cắt; bạn có thể sao chép lại."}); return true;
+    }
+    const sources = new Set(cut ? clip.cells.map(c => c.index) : []);
+    if (cut && targets.every(c => c.target === c.index)) { richClipboard.current = {...clip, cut:false}; return true; }
+    if (targets.length > 1 && targets.some(c => cells[c.target] && !sources.has(c.target)) && !window.confirm("Ghi đè nội dung các ô đích? Bạn có thể hoàn tác.")) return true;
+    rememberBulkEdit();
+    const next = [...cells], formats = {...cellFormats}, runs = {...cellTextRuns}, alignments = {...cellLineAlignments};
+    if (cut) sources.forEach(i => { next[i]=""; delete formats[i]; delete runs[i]; delete alignments[i]; });
+    targets.forEach(c => {
+      const i=c.target; next[i]=c.text;
+      delete runs[i]; delete alignments[i];
+      if (!contentOnly) {
+        formats[i]=structuredClone(c.format);
+        if (c.runs) runs[i]=structuredClone(c.runs);
+        if (c.alignments) alignments[i]=structuredClone(c.alignments);
+      } else if (formats[i]?.lineScales) { const f={...formats[i]}; delete f.lineScales; formats[i]=f; }
+    });
+    setCells(next); setCellFormats(formats); setCellTextRuns(runs); setCellLineAlignments(alignments);
+    if (clip.cut) richClipboard.current = {...clip, cut:false};
+    return true;
+  }
+
   function pasteGrid(startIndex: number, rows: string[][]) {
     const plan = createPastePlan(startIndex, rows, template, cells);
+    if (plan.skipped && !window.confirm(`Có ${plan.skipped} ô vượt ngoài lưới. Chỉ dán ${plan.updates.length} ô vừa lưới?`)) return;
+    if (plan.overwritten && plan.updates.length > 1 && !window.confirm(`Ghi đè ${plan.overwritten} ô đã có nội dung? Bạn có thể hoàn tác.`)) return;
     if (plan.updates.length) {
       rememberBulkEdit();
       const next = [...cells];
@@ -1048,6 +1218,7 @@ export function LabelDesigner() {
       setCells(next);
       setCellTextRuns(nextRuns);
       setCellLineAlignments(nextLineAlignments);
+      setCellFormats(previous => { const result = { ...previous }; plan.updates.forEach(({index}) => { if (result[index]?.lineScales) { const f = {...result[index]}; delete f.lineScales; result[index] = f; } }); return result; });
     }
     setNotice({
       kind: "info",
@@ -1207,10 +1378,13 @@ export function LabelDesigner() {
           return;
         }
         setToken(response.access_token);
+        retryAfter.current=0;
+        if(!conflictBlocked.current)setSaveStatus("");
         void (async () => {
           try {
             setBusy(true);
             const folderId = await ensureDataFolder(response.access_token!);
+            resetDriveBrowserInputs();
             setDriveFolderId(folderId);
             setDriveFolderPath([{ id: folderId, name: "Tem các khổ" }]);
             setDriveFiles(await listDriveEntries(response.access_token!, folderId));
@@ -1233,6 +1407,12 @@ export function LabelDesigner() {
     client.requestAccessToken({ prompt: "" });
   }
 
+  function downloadCurrentDraft() {
+    const blob=new Blob([JSON.stringify(currentProject(),null,2)],{type:"application/json"});
+    const url=URL.createObjectURL(blob);
+    const link=document.createElement("a");link.href=url;link.download=`${projectName.replace(/[\\/:*?"<>|]/g,"_")} - Ban nhap.json`;link.click();window.setTimeout(()=>URL.revokeObjectURL(url),1000);
+  }
+
   function currentProject(): LabelProject {
     return {
       schemaVersion: 1,
@@ -1249,44 +1429,86 @@ export function LabelDesigner() {
     };
   }
 
-  async function saveToDrive(): Promise<boolean> {
+  const latestSaveState = useRef({ currentFileId, currentProjectSnapshot, token, busy, driveModalOpen, unsavedPromptOpen });
+  useLayoutEffect(() => { latestSaveState.current = { currentFileId, currentProjectSnapshot, token, busy, driveModalOpen, unsavedPromptOpen }; });
+
+  async function saveToDrive(automatic = false): Promise<boolean> {
+    if (driveActionLock.current) return false;
+    if (saveFlight.current) {
+      if (automatic) return false;
+      await saveFlight.current;
+      // The caller may have captured older editor state. Do not write it again.
+      return latestSaveState.current.currentProjectSnapshot === projectSnapshot(savedDriveProjectRef.current ?? currentProject());
+    }
     if (!token || !driveFolderId) {
-      setNotice({ kind: "info", message: "Kết nối Google Drive trước khi lưu dự án." });
-      setDriveModalOpen(true);
+      if (!automatic) { setNotice({ kind: "info", message: "Kết nối Google Drive trước khi lưu dự án." }); setDriveModalOpen(true); }
       return false;
     }
-    setBusy(true);
-    try {
-      const project = currentProject();
-      const saved = await saveDriveProject(token, driveFolderId, project, currentFileId);
-      const savedProject = {
-        ...project,
-        name: saved.name.replace(/\.json$/i, "")
-      };
-      savedDriveProjectRef.current = savedProject;
-      setSavedDriveSnapshot(projectSnapshot(savedProject));
-      setCurrentFileId(saved.id);
-      setCurrentFileName(saved.name);
-      setProjectName(savedProject.name);
+    if (automatic && (!currentFileId || !hasUnsavedDriveChanges || conflictBlocked.current || Date.now() < retryAfter.current || busy || driveActionLock.current || driveModalOpen || unsavedPromptOpen)) return false;
+    if (!automatic && conflictBlocked.current) {
+      setNotice({kind:"warning",message:"Có xung đột phiên bản. Bản nháp được giữ trên thiết bị; không ghi đè tự động. Hãy sao lưu dữ liệu và xử lý phiên bản trên Drive."});
+      return false;
+    }
+    if (currentFileId && !hasUnsavedDriveChanges) return true;
+    const id=currentFileId;
+    const project=structuredClone(currentProject());
+    const base=savedDriveProjectRef.current;
+    const sessionToken=token;
+    if (!automatic) setBusy(true);
+    setSaveStatus("Đang lưu lên Google Drive...");
+    const task=(async()=>{
       try {
-        setDriveFiles(await listDriveEntries(token, driveFolderId));
-        setNotice({ kind: "success", message: "Đã lưu dự án lên Google Drive." });
-      } catch (error) {
-        reportDriveError(error, "Đã lưu tem lên Drive nhưng không tải mới được danh sách.");
-      }
-      return true;
-    } catch (error) {
-      reportDriveError(error, "Lưu dự án thất bại.");
-      return false;
-    } finally {
-      setBusy(false);
-    }
+        if (id && base) {
+          const meta=await getDriveProjectMetadata(sessionToken,id);
+          if (meta.trashed) throw new Error("Tem đã bị chuyển vào thùng rác.");
+          const remote=await loadDriveProject(sessionToken,id);
+          // A separate metadata check is best effort, not an atomic CAS.
+          const remoteSnapshot=projectSnapshot({...remote,name:base.name});
+          if (remoteSnapshot!==projectSnapshot(base) || meta.name.replace(/\.json$/i,"")!==base.name) {
+            conflictBlocked.current=true;
+            throw new Error("Phát hiện phiên bản khác trên Google Drive. Không ghi đè bản đã có.");
+          }
+        }
+        const saved=await saveDriveProject(sessionToken,driveFolderId,project,id,Boolean(id));
+        if (latestSaveState.current.currentFileId!==id) return false;
+        const savedProject={...project,name:project.name.replace(/\.json$/i,"")};
+        savedDriveProjectRef.current=savedProject;
+        const snapshot=projectSnapshot(savedProject);
+        setSavedDriveSnapshot(snapshot);
+        if (!id) {setCurrentFileId(saved.id);setCurrentFileName(saved.name);setProjectName(savedProject.name);}
+        retryAfter.current=0;
+        setSaveStatus("");
+        if(!automatic) setNotice({kind:"success",message:"Đã lưu dự án lên Google Drive."});
+        return true;
+      } catch(error) {
+        if(latestSaveState.current.currentFileId!==id) return false;
+        const message=error instanceof Error ? error.message : "Lưu dự án thất bại.";
+        retryAfter.current=Date.now()+30000;
+        if(message.includes("(401)")) {setToken(undefined);setSaveStatus("Hết hạn kết nối Drive. Vui lòng kết nối lại.");}
+        else if(conflictBlocked.current || message.includes("thùng rác") || message.includes("(404)") || message.includes("(403)")) {conflictBlocked.current=true;setSaveStatus(message);}
+        else setSaveStatus(localDraftOK.current ? "Chưa đồng bộ. Đã lưu trên thiết bị; sẽ thử lại." : "Chưa đồng bộ và không lưu được bản nháp!");
+        if(!automatic) setNotice({kind:"error",message});
+        return false;
+      } finally {if(!automatic)setBusy(false);}
+    })();
+    saveFlight.current=task;
+    try{return await task;}finally{if(saveFlight.current===task)saveFlight.current=null;}
   }
 
+  const autoSaveRef=useRef(saveToDrive);
+  useLayoutEffect(()=>{autoSaveRef.current=saveToDrive;});
+  useEffect(()=>{const id=window.setInterval(()=>void autoSaveRef.current(true),5000);return()=>window.clearInterval(id);},[]);
+  useEffect(()=>{
+    const beforeUnload=(event:BeforeUnloadEvent)=>{if(hasUnsavedDriveChanges || saveStatus === "Đang lưu lên Google Drive..."){event.preventDefault();event.returnValue="";}};
+    const shortcut=(event:KeyboardEvent)=>{if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==="s"&&!driveModalOpen&&!unsavedPromptOpen){event.preventDefault();void autoSaveRef.current(false);}};
+    window.addEventListener("beforeunload",beforeUnload);window.addEventListener("keydown",shortcut);
+    return()=>{window.removeEventListener("beforeunload",beforeUnload);window.removeEventListener("keydown",shortcut);};
+  },[hasUnsavedDriveChanges,driveModalOpen,unsavedPromptOpen,saveStatus]);
+
   async function openDriveList(skipUnsavedCheck = false) {
-    if (!skipUnsavedCheck && currentFileId && hasUnsavedDriveChanges) {
-      setUnsavedPromptOpen(true);
-      return;
+    if (!skipUnsavedCheck && currentFileId && (hasUnsavedDriveChanges || saveFlight.current)) {
+      const saved=await saveToDrive();
+      if(!saved || latestSaveState.current.currentProjectSnapshot!==projectSnapshot(savedDriveProjectRef.current ?? currentProject())) {setUnsavedPromptOpen(true);return;}
     }
     if (!token) {
       setDriveModalOpen(true);
@@ -1309,7 +1531,8 @@ export function LabelDesigner() {
   }
 
   async function refreshDriveList() {
-    if (!token || !driveFolderId) return;
+    if (!token || !driveFolderId || busy || driveActionLock.current) return;
+    driveActionLock.current = true;
     setBusy(true);
     try {
       setDriveFiles(await listDriveEntries(token, driveFolderId));
@@ -1317,47 +1540,62 @@ export function LabelDesigner() {
     } catch (error) {
       reportDriveError(error, "Không thể làm mới danh sách.");
     } finally {
+      driveActionLock.current = false;
       setBusy(false);
     }
   }
 
   async function openDriveFolder(folder: DriveEntry) {
-    if (!token || folder.mimeType !== DRIVE_FOLDER_MIME_TYPE) return;
+    if (!token || busy || driveActionLock.current || folder.mimeType !== DRIVE_FOLDER_MIME_TYPE) return;
+    driveActionLock.current = true;
     setBusy(true);
     try {
       setDriveFiles(await listDriveEntries(token, folder.id));
+      resetDriveBrowserInputs();
       setDriveFolderId(folder.id);
       setDriveFolderPath((path) => [...path, { id: folder.id, name: folder.name }]);
     } catch (error) {
       reportDriveError(error, "Không thể mở thư mục.");
     } finally {
+      driveActionLock.current = false;
       setBusy(false);
     }
   }
 
   async function navigateToDriveFolder(index: number) {
-    if (!token) return;
+    if (!token || busy || driveActionLock.current) return;
     const folder = driveFolderPath[index];
     if (!folder) return;
+    driveActionLock.current = true;
     setBusy(true);
     try {
       setDriveFiles(await listDriveEntries(token, folder.id));
+      resetDriveBrowserInputs();
       setDriveFolderId(folder.id);
       setDriveFolderPath((path) => path.slice(0, index + 1));
     } catch (error) {
       reportDriveError(error, "Không thể mở thư mục.");
     } finally {
+      driveActionLock.current = false;
       setBusy(false);
     }
   }
 
   async function discardDriveChangesAndContinue() {
+    if(saveFlight.current) {setNotice({kind:"warning",message:"Đang lưu tem, chưa thể bỏ thay đổi."});return;}
+    if (!window.confirm("Bỏ toàn bộ thay đổi chưa lưu của tem này? Thao tác này sẽ xóa bản nháp hiện tại.")) return;
     const savedProject = savedDriveProjectRef.current;
     if (!savedProject) {
       setNotice({ kind: "error", message: "Không tìm thấy phiên bản đã lưu để khôi phục." });
       return;
     }
 
+    if (richClipboard.current) richClipboard.current.cut = false;
+    setHistoryEpoch(n => n + 1);
+    setCanvasReset(n => n + 1);
+    setEditingCell(undefined);
+    conflictBlocked.current = false;
+    setSaveStatus("");
     setProjectName(savedProject.name);
     setTemplate(savedProject.template);
     setCells(savedProject.cells);
@@ -1377,7 +1615,7 @@ export function LabelDesigner() {
     setSelectedIndex(0);
     setSelectedCellIndices([0]);
     setTextSelection(undefined);
-    setUndoSnapshot(undefined);
+    typingGroup.current = undefined;
     setOverflowIndices([]);
     setSavedDriveSnapshot(projectSnapshot(savedProject));
     setCustomEditorOpen(Boolean(savedProject.template.custom));
@@ -1387,7 +1625,7 @@ export function LabelDesigner() {
 
   async function saveDriveChangesAndContinue() {
     const saved = await saveToDrive();
-    if (!saved) return;
+    if (!saved || latestSaveState.current.currentProjectSnapshot!==projectSnapshot(savedDriveProjectRef.current ?? currentProject())) return;
     setUnsavedPromptOpen(false);
     await openDriveList(true);
   }
@@ -1395,7 +1633,12 @@ export function LabelDesigner() {
   async function createDriveSubfolder(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const name = folderNameDraft.trim();
-    if (!token || !driveFolderId || !name) return;
+    if (!token || !driveFolderId || !name || busy || driveActionLock.current) return;
+    if (driveNameExists(driveFiles, name, true)) {
+      setNotice({ kind: "error", message: "Tên thư mục đã tồn tại." });
+      return;
+    }
+    driveActionLock.current = true;
     setBusy(true);
     try {
       await createDriveFolder(token, driveFolderId, name);
@@ -1406,13 +1649,23 @@ export function LabelDesigner() {
     } catch (error) {
       reportDriveError(error, "Tạo thư mục thất bại.");
     } finally {
+      driveActionLock.current = false;
       setBusy(false);
     }
   }
 
   async function createNewDriveProject(enteredName: string) {
     const name = enteredName.trim().replace(/\.json$/i, "").trim();
-    if (!token || !driveFolderId || !name) return;
+    if (!token || !driveFolderId || !name || busy || driveActionLock.current || saveFlight.current) return;
+    if (hasUnsavedDriveChanges) {
+      setNotice({ kind: "error", message: "Hãy lưu thay đổi của tem đang mở trước khi tạo tem mới." });
+      return;
+    }
+    if (driveNameExists(driveFiles, name, false)) {
+      setNotice({ kind: "error", message: "Tên tem đã tồn tại trong thư mục." });
+      return;
+    }
+    driveActionLock.current = true;
     setBusy(true);
     const freshProject: LabelProject = {
       schemaVersion: 1,
@@ -1431,6 +1684,12 @@ export function LabelDesigner() {
       const saved = await saveDriveProject(token, driveFolderId, freshProject);
       savedDriveProjectRef.current = freshProject;
       setSavedDriveSnapshot(projectSnapshot(freshProject));
+      if (richClipboard.current) richClipboard.current.cut = false;
+      setHistoryEpoch(n => n + 1);
+      setCanvasReset(n => n + 1);
+      setEditingCell(undefined);
+      conflictBlocked.current = false;
+      setSaveStatus("");
       setProjectName(freshProject.name);
       setCurrentFileId(saved.id);
       setCurrentFileName(saved.name);
@@ -1445,7 +1704,7 @@ export function LabelDesigner() {
       setSelectedIndex(0);
       setSelectedCellIndices([0]);
       setTextSelection(undefined);
-      setUndoSnapshot(undefined);
+      typingGroup.current = undefined;
       setOverflowIndices([]);
       setCustomEditorOpen(Boolean(freshProject.template.custom));
       setDriveFiles(await listDriveEntries(token, driveFolderId));
@@ -1456,12 +1715,18 @@ export function LabelDesigner() {
     } catch (error) {
       reportDriveError(error, "Tạo tem mới thất bại.");
     } finally {
+      driveActionLock.current = false;
       setBusy(false);
     }
   }
 
   async function openProject(file: DriveProjectFile) {
-    if (!token) return;
+    if (!token || busy || driveActionLock.current || saveFlight.current) return;
+    if (hasUnsavedDriveChanges) {
+      setNotice({ kind: "error", message: "Hãy đóng danh sách và lưu thay đổi của tem đang mở trước." });
+      return;
+    }
+    driveActionLock.current = true;
     setBusy(true);
     try {
       const loaded = await loadDriveProject(token, file.id);
@@ -1470,23 +1735,30 @@ export function LabelDesigner() {
       }
       const driveVersion = {
         ...loaded,
-        name: loaded.name || file.name.replace(/\.json$/i, "")
+        name: file.name.replace(/\.json$/i, "")
       };
-      savedDriveProjectRef.current = driveVersion;
-      setSavedDriveSnapshot(projectSnapshot(driveVersion));
       let project = driveVersion;
       let recoveredLocalDraft = false;
+      let recoveredConflict = false;
+      let preserveInvalidDraft = false;
       let draftWarning: string | undefined;
       try {
         const draft = window.localStorage.getItem(draftStorageKey(DRAFT_KEY, file.id));
         if (draft) {
-          const parsed: unknown = JSON.parse(draft);
+          let parsed: unknown;
+          try { parsed = JSON.parse(draft); } catch { parsed = undefined; }
           if (!isValidProject(parsed) || parsed.cells.length > 800) {
-            draftWarning = "Bản nháp cục bộ của dự án không hợp lệ. Đã mở phiên bản Google Drive.";
+            preserveInvalidDraft = true;
+            window.localStorage.setItem(`${draftStorageKey(DRAFT_KEY, file.id)}:invalid`, draft);
+            preserveInvalidDraft = false;
+            draftWarning = "Bản nháp cục bộ không hợp lệ; đã lưu riêng bản lỗi và mở phiên bản Drive.";
           } else {
-            if (isLocalDraftNewer(parsed.updatedAt, file.modifiedTime ?? loaded.updatedAt)) {
-              project = parsed;
+            if (projectSnapshot({...parsed,name:driveVersion.name}) !== projectSnapshot(driveVersion)) {
+              project = { ...parsed, name: driveVersion.name };
               recoveredLocalDraft = true;
+              const base = window.localStorage.getItem(`${draftStorageKey(DRAFT_KEY, file.id)}:base`);
+              recoveredConflict = base !== projectSnapshot(driveVersion);
+              if (recoveredConflict) draftWarning = "Bản nháp và Drive có thể khác phiên bản. Đã giữ bản nháp; tạm dừng đồng bộ để tránh ghi đè.";
             }
           }
         }
@@ -1494,6 +1766,15 @@ export function LabelDesigner() {
         draftWarning = `Không thể đọc bản nháp riêng của dự án: ${error instanceof Error ? error.message : "lỗi không xác định"
           }. Đã mở phiên bản Google Drive.`;
       }
+      if (preserveInvalidDraft) throw new Error("Không thể sao lưu bản nháp lỗi. Chưa mở tem để tránh làm mất dữ liệu.");
+      savedDriveProjectRef.current = driveVersion;
+      setSavedDriveSnapshot(projectSnapshot(driveVersion));
+      if (richClipboard.current) richClipboard.current.cut = false;
+      setHistoryEpoch(n => n + 1);
+      setCanvasReset(n => n + 1);
+      setEditingCell(undefined);
+      conflictBlocked.current = recoveredConflict;
+      setSaveStatus(recoveredConflict ? "Bản nháp có thể xung đột với Drive. Tạm dừng đồng bộ." : "");
       setProjectName(project.name || file.name.replace(/\.json$/i, ""));
       setTemplate(project.template);
       setCells(project.cells);
@@ -1512,9 +1793,11 @@ export function LabelDesigner() {
       setOffsetY(project.offsetY);
       setSelectedIndex(0);
       setTextSelection(undefined);
-      setUndoSnapshot(undefined);
+      typingGroup.current = undefined;
       setCurrentFileId(file.id);
       setCurrentFileName(file.name);
+      setSelectedCellIndices([0]);
+      resetDriveBrowserInputs();
       setCustomEditorOpen(Boolean(project.template.custom));
       setDriveModalOpen(false);
       setProjectCreatorOpen(false);
@@ -1530,48 +1813,133 @@ export function LabelDesigner() {
     } catch (error) {
       reportDriveError(error, "Mở dự án thất bại.");
     } finally {
+      driveActionLock.current = false;
       setBusy(false);
     }
   }
 
-  async function renameFile(file: DriveProjectFile) {
-    if (!token || !renameValue.trim()) return;
+  async function renameFile(file: DriveEntry) {
+    const isFolder = file.mimeType === DRIVE_FOLDER_MIME_TYPE;
+    const name = isFolder ? renameValue.trim() : renameValue.trim().replace(/\.json$/i, "").trim();
+    if (!token || !name || busy || driveActionLock.current || file.id === driveFolderPath[0]?.id) return;
+    if (file.id === currentFileId && (hasUnsavedDriveChanges || saveFlight.current)) {
+      setNotice({ kind: "error", message: "Hãy lưu tem đang mở trước khi đổi tên." });
+      return;
+    }
+    if (driveNameExists(driveFiles, name, isFolder, file.id)) {
+      setNotice({ kind: "error", message: "Tên này đã tồn tại trong thư mục." });
+      return;
+    }
+    driveActionLock.current = true;
     setBusy(true);
     try {
-      const nextName = ensureJsonExtension(renameValue);
-      await renameDriveProject(token, file.id, renameValue);
-      setDriveFiles((current) =>
-        current.map((item) => (item.id === file.id ? { ...item, name: nextName } : item))
-      );
+      const nextName = isFolder ? name : ensureJsonExtension(name);
+      await renameDriveProject(token, file.id, name, isFolder);
+      setDriveFiles((current) => current.map((item) => item.id === file.id ? { ...item, name: nextName } : item));
+      setDriveFolderPath((path) => path.map((item) => item.id === file.id ? { ...item, name: nextName } : item));
       if (currentFileId === file.id) {
         setCurrentFileName(nextName);
-        setProjectName(nextName.replace(/\.json$/i, ""));
+        setProjectName(name);
+        if (savedDriveProjectRef.current) {
+          const renamed = { ...savedDriveProjectRef.current, name };
+          savedDriveProjectRef.current = renamed;
+          setSavedDriveSnapshot(projectSnapshot(renamed));
+        }
       }
       setRenameId(undefined);
-      setNotice({ kind: "success", message: "Đã đổi tên dự án." });
+      setNotice({ kind: "success", message: "Đã đổi tên." });
     } catch (error) {
       reportDriveError(error, "Đổi tên thất bại.");
     } finally {
+      driveActionLock.current = false;
       setBusy(false);
     }
   }
 
-  async function removeFile(file: DriveProjectFile) {
-    if (!token || !window.confirm(`Xóa vĩnh viễn "${file.name}" khỏi Google Drive?`)) return;
+  async function removeFile(file: DriveEntry) {
+    if (!token || busy || driveActionLock.current || file.id === driveFolderPath[0]?.id) return;
+    const isFolder = file.mimeType === DRIVE_FOLDER_MIME_TYPE;
+    if (file.id === currentFileId) {
+      setNotice({ kind: "error", message: "Hãy mở một tem khác trước khi xóa tem đang mở." });
+      return;
+    }
+    if (!window.confirm(`Chuyển "${visibleDriveName(file)}" vào thùng rác Google Drive?`)) return;
+    driveActionLock.current = true;
     setBusy(true);
     try {
+      if (isFolder && await folderHasChildren(token, file.id)) {
+        setNotice({ kind: "error", message: "Thư mục này vẫn còn dữ liệu. Vui lòng xử lý các file bên trong hoặc liên hệ người quản trị." });
+        return;
+      }
       await deleteDriveProject(token, file.id);
       setDriveFiles((current) => current.filter((item) => item.id !== file.id));
-      if (currentFileId === file.id) {
-        setCurrentFileId(undefined);
-        setCurrentFileName(undefined);
-        savedDriveProjectRef.current = undefined;
-        setSavedDriveSnapshot(undefined);
-      }
-      setNotice({ kind: "success", message: "Đã xóa dự án khỏi Google Drive." });
+      if (renameId === file.id) setRenameId(undefined);
+      if (duplicateSource?.id === file.id) setDuplicateSource(undefined);
+      setNotice({ kind: "success", message: "Đã chuyển vào thùng rác Google Drive." });
     } catch (error) {
-      reportDriveError(error, "Xóa dự án thất bại.");
+      reportDriveError(error, "Xóa thất bại.");
     } finally {
+      driveActionLock.current = false;
+      setBusy(false);
+    }
+  }
+
+  function beginDuplicate(file: DriveEntry) {
+    setRenameId(undefined);
+    setFolderCreatorOpen(false);
+    setProjectCreatorOpen(false);
+    setDuplicateSource(file);
+    setDuplicateName(duplicateProjectName(driveFiles, file));
+  }
+
+  async function duplicateFile() {
+    const source = duplicateSource;
+    const name = duplicateName.trim().replace(/\.json$/i, "").trim();
+    if (!token || !driveFolderId || !source || !name || busy || driveActionLock.current) return;
+    if (driveNameExists(driveFiles, name, false)) {
+      setNotice({ kind: "error", message: "Tên tem đã tồn tại trong thư mục." });
+      return;
+    }
+    const folderId = driveFolderId;
+    driveActionLock.current = true;
+    setBusy(true);
+    let creating = false;
+    try {
+      // Use the persisted source. Never silently ignore a newer local draft.
+      let project = source.id === currentFileId && hasUnsavedDriveChanges ? currentProject() : await loadDriveProject(token, source.id);
+      if (source.id !== currentFileId) {
+        const draft = window.localStorage.getItem(draftStorageKey(DRAFT_KEY, source.id));
+        if (draft) {
+          const parsed: unknown = JSON.parse(draft);
+          if (!isValidProject(parsed) || isLocalDraftNewer(parsed.updatedAt, source.modifiedTime ?? project.updatedAt)) {
+            throw new Error("Tem gốc có bản nháp cần kiểm tra. Hãy mở và lưu tem gốc trước khi nhân bản.");
+          }
+        }
+      }
+      if (!isValidProject(project) || project.cells.length > 800) throw new Error("Tem gốc không hợp lệ.");
+      project = duplicateProjectSnapshot(project, name, new Date().toISOString());
+      creating = true;
+      const saved = await saveDriveProject(token, folderId, project);
+      creating = false;
+      setDuplicateSource(undefined);
+      setDuplicateName("");
+      if (!filterDriveEntries([{ ...saved, mimeType: "application/json" }], driveSearch).length) setDriveSearch("");
+      setDriveFiles((current) => [...current, { ...saved, mimeType: "application/json", templateName: project.template.name }].sort((a, b) => {
+        const af = a.mimeType === DRIVE_FOLDER_MIME_TYPE;
+        const bf = b.mimeType === DRIVE_FOLDER_MIME_TYPE;
+        return af !== bf ? (af ? -1 : 1) : a.name.localeCompare(b.name, "vi", { sensitivity: "base" });
+      }));
+      setNotice({ kind: "success", message: `Đã nhân bản thành "${name}".` });
+    } catch (error) {
+      if (creating) {
+        setDuplicateSource(undefined);
+        reportDriveError(error, "Không xác nhận được kết quả nhân bản.");
+        setNotice({ kind: "error", message: "Không xác nhận được kết quả nhân bản. Hãy làm mới danh sách để kiểm tra trước khi thử lại." });
+      } else {
+        reportDriveError(error, "Nhân bản thất bại.");
+      }
+    } finally {
+      driveActionLock.current = false;
       setBusy(false);
     }
   }
@@ -1653,6 +2021,14 @@ export function LabelDesigner() {
           <div className="ribbon-group text-tools">
             <span className="ribbon-label">ĐỊNH DẠNG</span>
             <div className="format-controls">
+              <button type="button" className="format-icon-button" title="Hoàn tác (Ctrl+Z)" aria-label="Hoàn tác" disabled={!historyCounts.undo || busy} onMouseDown={e => e.preventDefault()} onClick={() => stepHistory()}>↶</button>
+              <button type="button" className="format-icon-button" title="Làm lại (Ctrl+Y)" aria-label="Làm lại" disabled={!historyCounts.redo || busy} onMouseDown={e => e.preventDefault()} onClick={() => stepHistory(true)}>↷</button>
+              <label className="vertical-scale-control" title="Kéo giãn chữ dọc, áp dụng theo dòng hoặc ô">
+                <span aria-hidden="true">↕</span><select title="Kéo giãn chữ dọc" aria-label="Kéo giãn chữ dọc" value={selectedScale} onChange={e => applyVerticalScale(Number(e.target.value))}>
+                  <option value="" disabled>—</option>
+                  {Array.from(new Set([50,75,100,110,125,150,175,200,225,250,275,300,...(selectedScale ? [Number(selectedScale)] : [])])).sort((a,b)=>a-b).map(v => <option key={v} value={v}>{v}%</option>)}
+                </select>
+              </label>
               <label className="font-family-control">
                 <select
                   value={selectedFormat.fontFamily}
@@ -1696,6 +2072,7 @@ export function LabelDesigner() {
               <button
                 type="button"
                 className={`format-icon-button${selectedFormat.bold ? " active" : ""}`}
+                onMouseDown={e => e.preventDefault()}
                 onClick={() => updateFormat("bold", !selectedFormat.bold)}
                 aria-label="In đậm"
                 title="In đậm"
@@ -1706,6 +2083,7 @@ export function LabelDesigner() {
                   type="button"
                   key={alignment}
                   className={`format-icon-button align-icon${selectedFormat.align === alignment ? " active" : ""}`}
+                  onMouseDown={e => e.preventDefault()}
                   onClick={() => updateFormat("align", alignment)}
                   aria-label={`Căn ${alignmentLabels[alignment]} ${alignmentTargetDescription}`}
                   title={`Căn ${alignmentLabels[alignment]} ${alignmentTargetDescription}`}
@@ -1756,7 +2134,7 @@ export function LabelDesigner() {
           <button
             type="button"
             className={`google-button${token ? " connected" : ""}`}
-            onClick={() => void openDriveList()}
+            onClick={() => token ? void openDriveList() : connectGoogle()}
             disabled={busy || (!googleReady && Boolean(clientId))}
             style={{ fontSize: "10px" }}
           >
@@ -1803,6 +2181,8 @@ export function LabelDesigner() {
               <Icon name="save" size={15} />
               <span>{currentFileName?.replace(/\.json$/i, "") ?? "Chưa mở file JSON"}</span>
             </button>
+            {currentFileId && <small className="drive-sync-status" role="status">{saveStatus || (hasUnsavedDriveChanges ? "Có thay đổi chưa đồng bộ" : "Đã lưu tất cả thay đổi")}</small>}
+            {hasUnsavedDriveChanges && saveStatus && !saveStatus.startsWith("Đang lưu") && <button type="button" className="secondary-button" onClick={downloadCurrentDraft}>Tải bản nháp JSON</button>}
           </div>
           <div className="sidebar-section">
             <div className="section-title"><span>Thông số tem</span></div>
@@ -1860,7 +2240,7 @@ export function LabelDesigner() {
             <div className="section-title"><span>Thao tác nhanh</span></div>
             <ToolbarButton onClick={duplicateSelected}><Icon name="copy" size={16} /> Nhân bản ô đang chọn</ToolbarButton>
             <ToolbarButton onClick={fillBlanks}><Icon name="check" size={16} /> Điền dữ liệu ô trống</ToolbarButton>
-            <ToolbarButton onClick={undoBulkEdit} disabled={!undoSnapshot}>Hoàn tác thao tác hàng loạt</ToolbarButton>
+            <ToolbarButton onClick={() => stepHistory()} disabled={!historyCounts.undo}>Hoàn tác thao tác hàng loạt</ToolbarButton>
             <ToolbarButton onClick={clearAll} className="danger-action"><Icon name="trash" size={16} /> Xóa toàn bộ nội dung</ToolbarButton>
           </div> */}
 
@@ -1902,6 +2282,14 @@ export function LabelDesigner() {
 
           <div className="sheet-scroll-area">
             <SheetCanvas
+              key={`${currentFileId ?? "local"}:${canvasReset}`}
+              onEditingChange={setEditingCell}
+              onHistory={stepHistory}
+              onCopyCells={copyCells}
+              onPasteRich={pasteRichCells}
+              onClearCells={clearSelectedCells}
+              onCancelCut={() => { if (richClipboard.current) richClipboard.current.cut = false; }}
+              projectIdentity={currentFileId ?? "local"}
               template={template}
               cells={cells}
               format={format}
@@ -1989,9 +2377,10 @@ export function LabelDesigner() {
               </div>
             </div>
             <p className="unsaved-dialog-message">
-              Chọn cách xử lý trước khi mở tem khác. Bản nháp trên thiết bị vẫn được lưu riêng.
+              Chọn cách xử lý trước khi mở tem khác. Nếu không lưu được lên Drive, hãy tải bản nháp JSON trước khi bỏ thay đổi.
             </p>
             <div className="unsaved-dialog-actions">
+              <button type="button" className="secondary-button" onClick={downloadCurrentDraft}>Tải bản nháp JSON</button>
               <button
                 type="button"
                 className="secondary-button"
@@ -2044,7 +2433,7 @@ export function LabelDesigner() {
                 </p>
               </div>
               {token && currentFileId && (
-                <button type="button" className="close-button" onClick={() => setDriveModalOpen(false)} aria-label="Đóng">×</button>
+                <button type="button" className="close-button" disabled={busy} onClick={() => setDriveModalOpen(false)} aria-label="Đóng">×</button>
               )}
             </div>
             {!token ? (
@@ -2105,6 +2494,7 @@ export function LabelDesigner() {
                           setFolderNameDraft("");
                         } else {
                           setFolderCreatorOpen(true);
+                          setDuplicateSource(undefined);
                           setProjectCreatorOpen(false);
                           setNewProjectNameDraft("");
                           setFolderNameDraft("");
@@ -2133,6 +2523,7 @@ export function LabelDesigner() {
                           setNewProjectNameDraft("");
                         } else {
                           setProjectCreatorOpen(true);
+                          setDuplicateSource(undefined);
                           setFolderCreatorOpen(false);
                           setFolderNameDraft("");
                           setNewProjectNameDraft("");
@@ -2202,18 +2593,37 @@ export function LabelDesigner() {
                     </button>
                   </form>
                 )}
-                <div className="drive-file-list">
-                  {driveFiles.length === 0 ? (
+                <div className="drive-search-bar">
+                  <input type="search" value={driveSearch} disabled={busy} onChange={(event) => setDriveSearch(event.target.value)} placeholder="Tìm trong thư mục này..." aria-label="Tìm trong thư mục này" />
+                  {driveSearch && <button type="button" className="secondary-button" disabled={busy} onClick={() => setDriveSearch("")}>Xóa tìm kiếm</button>}
+                  <span aria-live="polite">{filteredDriveFiles.length}/{driveFiles.length} mục</span>
+                </div>
+                {duplicateSource && (
+                  <form className="project-create-form" onSubmit={(event) => { event.preventDefault(); void duplicateFile(); }}>
+                    <label htmlFor="duplicate-project-name">Nhân bản tem</label>
+                    <input id="duplicate-project-name" autoFocus onFocus={(event) => event.target.select()} value={duplicateName} disabled={busy} onChange={(event) => setDuplicateName(event.target.value)} onKeyDown={(event) => { if (event.key === "Escape" && !busy) { event.stopPropagation(); setDuplicateSource(undefined); } }} aria-label="Tên tem nhân bản" />
+                    <button type="submit" className="small-primary" disabled={busy || !duplicateName.trim().replace(/\.json$/i, "").trim()}>Nhân bản</button>
+                    <button type="button" className="secondary-button" disabled={busy} onClick={() => setDuplicateSource(undefined)}>Hủy</button>
+                  </form>
+                )}
+                <div className="drive-file-list" aria-busy={busy}>
+                  {busy && driveFiles.length === 0 ? <div className="empty-drive">Đang tải...</div> : driveFiles.length === 0 ? (
                     <div className="empty-drive">
                       <Icon name="folder" size={28} />
                       <strong>Thư mục này đang trống</strong>
                       <span>Tạo thư mục con hoặc tạo tem mới để bắt đầu.</span>
                     </div>
-                  ) : driveFiles.map((entry) => {
+                  ) : filteredDriveFiles.length === 0 ? (
+                    <div className="empty-drive"><strong>Không tìm thấy kết quả</strong><span>Hãy thử nhập tên khác.</span></div>
+                  ) : filteredDriveFiles.map((entry) => {
                     const isFolder = entry.mimeType === DRIVE_FOLDER_MIME_TYPE;
-                    const displayName = isFolder ? entry.name : entry.name.replace(/\.json$/i, "");
+                    const displayName = visibleDriveName(entry);
                     return (
-                      <div className={`drive-file-row${isFolder ? " drive-folder-row" : ""}`} key={entry.id}>
+                      <div className={`drive-file-row${isFolder ? " drive-folder-row" : ""}`} key={entry.id}
+                        onDoubleClick={(event) => {
+                          if (busy || renameId === entry.id || (event.target instanceof Element && event.target.closest("button,input,form"))) return;
+                          if (isFolder) void openDriveFolder(entry); else void openProject(entry);
+                        }}>
                         <div
                           className={`file-type-icon${isFolder ? " folder-type-icon" : " label-type-icon"}`}
                           title={isFolder ? "Thư mục" : "Tem nhãn"}
@@ -2224,7 +2634,7 @@ export function LabelDesigner() {
                           <div className="file-name-heading">
                             {renameId === entry.id ? (
                               <form onSubmit={(event) => { event.preventDefault(); void renameFile(entry); }}>
-                                <input value={renameValue} onChange={(event) => setRenameValue(event.target.value)} autoFocus aria-label="Tên mới" />
+                                <input value={renameValue} disabled={busy} onChange={(event) => setRenameValue(event.target.value)} onKeyDown={(event) => { if (event.key === "Escape") { event.stopPropagation(); setRenameId(undefined); } }} autoFocus onFocus={(event) => event.target.select()} aria-label="Tên mới" />
                               </form>
                             ) : <strong title={displayName}>{displayName}</strong>}
                             {!isFolder && (
@@ -2244,41 +2654,19 @@ export function LabelDesigner() {
                                 : "Dự án tem"}
                           </span>
                         </div>
-                        {isFolder ? (
-                          <button
-                            type="button"
-                            className="open-file"
-                            disabled={busy}
-                            onClick={() => void openDriveFolder(entry)}
-                          >
-                            Mở thư mục
-                          </button>
-                        ) : (
-                          <>
-                            {renameId === entry.id ? (
-                              <button type="button" className="file-action save-rename" disabled={busy} onClick={() => void renameFile(entry)} aria-label="Lưu tên">
-                                <Icon name="check" size={16} />
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                className="file-action rename-file"
-                                disabled={busy}
-                                onClick={() => { setRenameId(entry.id); setRenameValue(entry.name.replace(/\.json$/i, "")); }}
-                                aria-label="Đổi tên"
-                                title="Đổi tên file"
-                              >
-                                <span>Đổi tên</span>
-                              </button>
-                            )}
-                            <button type="button" className="file-action delete-file" disabled={busy} onClick={() => void removeFile(entry)} aria-label={`Xóa ${entry.name}`}>
-                              <Icon name="trash" size={16} />
-                            </button>
-                            <button type="button" className="open-file" disabled={busy} onClick={() => void openProject(entry)}>
-                              Mở
-                            </button>
-                          </>
-                        )}
+                        <div className="drive-row-actions">
+                          {renameId === entry.id ? (
+                            <>
+                              <button type="button" className="file-action save-rename" disabled={busy} onClick={() => void renameFile(entry)} aria-label="Lưu tên"><Icon name="check" size={16} /></button>
+                              <button type="button" className="file-action" disabled={busy} onClick={() => setRenameId(undefined)}>Hủy</button>
+                            </>
+                          ) : (
+                            <button type="button" className="file-action rename-file" disabled={busy} onClick={() => { setDuplicateSource(undefined); setRenameId(entry.id); setRenameValue(displayName); }}>Đổi tên</button>
+                          )}
+                          {!isFolder && <button type="button" className="file-action rename-file" disabled={busy} onClick={() => beginDuplicate(entry)} title="Nhân bản tem">Nhân bản</button>}
+                          <button type="button" className="file-action delete-file" disabled={busy} onClick={() => void removeFile(entry)} aria-label={`Xóa ${entry.name}`} title="Chuyển vào thùng rác"><Icon name="trash" size={16} /></button>
+                          <button type="button" className="open-file" disabled={busy || renameId === entry.id} onClick={() => { if (isFolder) void openDriveFolder(entry); else void openProject(entry); }}>{isFolder ? "Mở thư mục" : "Mở"}</button>
+                        </div>
                       </div>
                     );
                   })}
@@ -2286,7 +2674,7 @@ export function LabelDesigner() {
                 <div className="dialog-footer">
                   <span>Chỉ liệt kê thư mục và dự án tem trong vùng AnThinh.</span>
                   {currentFileId && (
-                    <button type="button" className="secondary-button" onClick={() => setDriveModalOpen(false)}>Đóng</button>
+                    <button type="button" className="secondary-button" disabled={busy} onClick={() => setDriveModalOpen(false)}>Đóng</button>
                   )}
                 </div>
               </>

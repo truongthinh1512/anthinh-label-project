@@ -1,5 +1,6 @@
 "use client";
 
+import { createPortal } from "react-dom";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type {
   CSSProperties,
@@ -34,6 +35,13 @@ type SheetCanvasProps = {
   onFillRange: (indices: number[], direction: "down" | "right") => void;
   onFillHandle: (sourceIndices: number[], destinationIndex: number) => void;
   onOverflowChange: (indices: number[]) => void;
+  onEditingChange: (index: number | undefined) => void;
+  onHistory: (redo: boolean) => void;
+  projectIdentity: string;
+  onCopyCells: (indices: number[], cut: boolean) => string;
+  onPasteRich: (marker: string | undefined, start: number, contentOnly: boolean) => boolean;
+  onClearCells: (indices: number[], reset: boolean) => void;
+  onCancelCut: () => void;
 };
 
 function readEditorSelection(editor: HTMLDivElement) {
@@ -260,7 +268,10 @@ function renderAlignedTextRunsHtml(
     );
     const alignment = lineAlignments[lineIndex] ?? cellFormat.align;
     const textAlignLast = alignment === "justify" ? "justify" : "auto";
-    return `<div class="label-text-line" data-line-index="${lineIndex}" style="text-align:${alignment};text-align-last:${textAlignLast}">${content || "<br>"}</div>`;
+    const scale = Math.min(300, Math.max(50, cellFormat.lineScales?.[lineIndex] ?? cellFormat.verticalScale ?? 100)) / 100;
+    const style = `text-align:${alignment};text-align-last:${textAlignLast}`;
+    if (scale === 1) return `<div class="label-text-line" data-line-index="${lineIndex}" style="${style}">${content || "<br>"}</div>`;
+    return `<div class="label-text-line label-scaled-line" data-line-index="${lineIndex}" data-scale="${scale}" style="${style}"><div class="label-scaled-inner" style="transform:scaleY(${scale})">${content || "<br>"}</div></div>`;
   });
   return `<div class="label-text-lines">${lines.join("")}</div>`;
 }
@@ -311,8 +322,10 @@ export function SheetCanvas({
   onPasteGrid,
   onFillRange,
   onFillHandle,
-  onOverflowChange
+  onOverflowChange,
+  onEditingChange, onHistory, projectIdentity, onCopyCells, onPasteRich, onClearCells, onCancelCut
 }: SheetCanvasProps) {
+  const stageRef = useRef<HTMLDivElement>(null);
   const editors = useRef<Array<HTMLDivElement | null>>([]);
   const previews = useRef<Array<HTMLDivElement | null>>([]);
   const pendingSelection = useRef<{ index: number; start: number; end: number } | undefined>(undefined);
@@ -331,13 +344,26 @@ export function SheetCanvas({
     startX: number;
     startY: number;
     started: boolean;
+    x: number;
+    y: number;
+    handle: HTMLButtonElement;
   } | undefined>(undefined);
+  const fillScrollFrame = useRef<number | null>(null);
+  const fillScrollTime = useRef<number | null>(null);
   const previewDestination = useRef<number | null>(null);
   const restoredSelectionToken = useRef(0);
   const lastLineAlignmentChangeToken = useRef(lineAlignmentChangeToken);
   const [selectionAnchor, setSelectionAnchor] = useState(selectedIndex);
   const [selectionEnd, setSelectionEnd] = useState(selectedIndex);
   const [editingIndex, setEditingIndex] = useState<number>();
+  useEffect(() => { onEditingChange(editingIndex); }, [editingIndex, onEditingChange]);
+  const composing = useRef(false);
+  const mounted = useRef(true);
+  const latestPaste = useRef({ onPasteRich, onPasteGrid });
+  latestPaste.current = { onPasteRich, onPasteGrid };
+  useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;};},[]);
+  const [menu, setMenu] = useState<{x:number;y:number;index:number;indices:number[]}>();
+  const [clipboardHint,setClipboardHint] = useState("");
   const [showTextSelection, setShowTextSelection] = useState(false);
   const [selectionCancelled, setSelectionCancelled] = useState(false);
   const [fillPreview, setFillPreview] = useState<{
@@ -359,21 +385,43 @@ export function SheetCanvas({
   useEffect(() => {
     if (lastLineAlignmentChangeToken.current === lineAlignmentChangeToken) return;
     lastLineAlignmentChangeToken.current = lineAlignmentChangeToken;
-    setEditingIndex(undefined);
+    // Preserve edit mode and logical selection after applying line formatting.
   }, [lineAlignmentChangeToken]);
 
-  useEffect(() => {
-    const frame = window.requestAnimationFrame(() => {
-      const overflowing = previews.current.flatMap((element, index) =>
-        element &&
-        (element.scrollHeight > element.clientHeight + 1 ||
-          element.scrollWidth > element.clientWidth + 1)
-          ? [index]
-          : []
-      );
+  useLayoutEffect(() => {
+    let frame = 0;
+    let alive = true;
+    const scaled = editors.current.flatMap(editor => editor ? Array.from(editor.querySelectorAll<HTMLElement>(".label-scaled-line")) : []);
+    function measure() {
+      if (!alive) return;
+      for (const line of scaled) {
+        const inner = line.firstElementChild as HTMLElement | null;
+        if (!inner || !line.isConnected) continue;
+        const scale = Number(line.dataset.scale);
+        // offsetHeight excludes the CSS transform and page preview zoom.
+        const naturalHeight = parseFloat(getComputedStyle(inner).height) || inner.offsetHeight;
+        const height = naturalHeight * scale;
+        line.style.height = `${height}px`;
+      }
+      const overflowing = editors.current.flatMap((editor,index) => {
+        if (!editor || index>=cells.length) return [];
+        const content = editor.firstElementChild as HTMLElement | null;
+        if (!content) return [];
+        const css=getComputedStyle(editor);
+        const availableH=editor.clientHeight-parseFloat(css.paddingTop)-parseFloat(css.paddingBottom);
+        const availableW=editor.clientWidth-parseFloat(css.paddingLeft)-parseFloat(css.paddingRight);
+        return content.scrollHeight>availableH+1 || content.offsetHeight>availableH+1 || content.scrollWidth>availableW+1 ? [index] : [];
+      });
       onOverflowChange(overflowing);
-    });
-    return () => window.cancelAnimationFrame(frame);
+    }
+    function schedule() { cancelAnimationFrame(frame); frame=requestAnimationFrame(measure); }
+    measure();
+    const observer=typeof ResizeObserver!=="undefined" ? new ResizeObserver(schedule) : undefined;
+    scaled.forEach(line=>{if(line.firstElementChild) observer?.observe(line.firstElementChild);});
+    document.fonts?.ready.then(()=>{if(alive)schedule();});
+    window.addEventListener("beforeprint",measure);
+    window.addEventListener("resize",schedule);
+    return ()=>{alive=false;cancelAnimationFrame(frame);observer?.disconnect();window.removeEventListener("beforeprint",measure);window.removeEventListener("resize",schedule);};
   }, [cells, cellFormats, cellTextRuns, cellLineAlignments, format, onOverflowChange, template]);
 
   useLayoutEffect(() => {
@@ -419,9 +467,12 @@ export function SheetCanvas({
     ) {
       if (document.activeElement === document.body) editor.focus();
       restoreEditorSelection(editor, target.start, target.end);
+      pendingSelection.current = undefined;
+      restoredSelectionToken.current = selectionRestoreToken;
+    } else if (!editor || editingIndex !== target.index) {
+      pendingSelection.current = undefined;
+      restoredSelectionToken.current = selectionRestoreToken;
     }
-    pendingSelection.current = undefined;
-    restoredSelectionToken.current = selectionRestoreToken;
   }, [
     cells,
     cellFormats,
@@ -558,6 +609,11 @@ export function SheetCanvas({
   }
 
   function handleKeyDown(event: KeyboardEvent<HTMLDivElement>, index: number) {
+    if (event.nativeEvent.isComposing || composing.current) return;
+    const key = event.key.toLowerCase();
+    if ((event.ctrlKey || event.metaKey) && (key === "z" || key === "y")) { event.preventDefault(); onHistory(key === "y" || event.shiftKey); return; }
+    if (event.key === "Escape") { setMenu(undefined); onCancelCut(); if (editingIndex === index) { setEditingIndex(undefined); setShowTextSelection(false); onTextSelection(index,0,0); } return; }
+    if (editingIndex !== index && (event.key === "Delete" || event.key === "Backspace")) { event.preventDefault(); onClearCells(selectionIndices,false); return; }
     if ((event.ctrlKey || event.metaKey) && ["d", "r"].includes(event.key.toLowerCase())) {
       event.preventDefault();
       const range = selectionIndices;
@@ -565,6 +621,21 @@ export function SheetCanvas({
         onFillRange(range, event.key.toLowerCase() === "d" ? "down" : "right");
       }
       return;
+    }
+
+    if (editingIndex === index && (event.key === "Backspace" || event.key === "Delete")) {
+      const editor=editors.current[index];
+      if(editor) {
+        const sel=readEditorSelection(editor), text=cells[index]??"";
+        const start=Math.min(sel.start,sel.end), end=Math.max(sel.start,sel.end);
+        if (start!==end || (event.key==="Backspace" && text[start-1]==="\n") || (event.key==="Delete" && text[start]==="\n")) {
+          event.preventDefault();
+          const from=start===end && event.key==="Backspace" ? start-1 : start;
+          const to=start===end && event.key==="Delete" ? end+1 : end;
+          pendingSelection.current={index,start:from,end:from};
+          onChange(index,text.slice(0,from)+text.slice(to),from);onTextSelection(index,from,from);return;
+        }
+      }
     }
 
     if (event.key === "Enter") {
@@ -586,36 +657,57 @@ export function SheetCanvas({
     if (editingIndex !== index) return;
   }
 
-  function handleCopy(event: ClipboardEvent<HTMLDivElement>) {
-    const textSelection = window.getSelection();
-    if (
-      textSelection &&
-      !textSelection.isCollapsed &&
-      event.currentTarget.contains(textSelection.anchorNode) &&
-      event.currentTarget.contains(textSelection.focusNode)
-    ) return;
-
-    const indices = selectionIndices;
+  function makeClipboard(indices: number[], cut: boolean) {
+    const marker = onCopyCells(indices, cut);
+    const firstRow = Math.min(...indices.map(i => Math.floor(i / template.cols)));
+    const firstColumn = Math.min(...indices.map(i => i % template.cols));
+    const lastRow = Math.max(...indices.map(i => Math.floor(i / template.cols)));
+    const lastColumn = Math.max(...indices.map(i => i % template.cols));
+    const rows = Array.from({length:lastRow-firstRow+1},(_,r)=>Array.from({length:lastColumn-firstColumn+1},(_,c)=>cells[(firstRow+r)*template.cols+firstColumn+c] ?? ""));
+    return { marker, text:rows.map(r=>r.join("\t")).join("\n"), html:`<table data-anthinh-clipboard="${marker}">${rows.map(row=>`<tr>${row.map(cell=>`<td>${escapeHtml(cell).replace(/\n/g,"<br>")}</td>`).join("")}</tr>`).join("")}</table>` };
+  }
+  function handleCopy(event: ClipboardEvent<HTMLDivElement>, cut = false) {
+    if (editingIndex === selectedIndex) return;
+    if (!selectionIndices.length) return;
     event.preventDefault();
-
-    const firstRow = Math.floor(indices[0] / template.cols);
-    const firstColumn = indices[0] % template.cols;
-    const lastRow = Math.floor(indices[indices.length - 1] / template.cols);
-    const lastColumn = indices[indices.length - 1] % template.cols;
-    const copiedRows = Array.from({ length: lastRow - firstRow + 1 }, (_, rowOffset) =>
-      Array.from({ length: lastColumn - firstColumn + 1 }, (_, columnOffset) => {
-        const value = cells[(firstRow + rowOffset) * template.cols + firstColumn + columnOffset] ?? "";
-        return value;
-      })
-    );
-    const text = copiedRows.map((row) => row.join("\t")).join("\n");
-    const html = `<table>${copiedRows
-      .map((row) => `<tr>${row.map((cell) =>
-        `<td>${cell.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\n/g, "<br>")}</td>`
-      ).join("")}</tr>`)
-      .join("")}</table>`;
-    event.clipboardData.setData("text/plain", text);
-    event.clipboardData.setData("text/html", html);
+    const data=makeClipboard(selectionIndices,cut);
+    event.clipboardData.setData("text/plain",data.text);
+    event.clipboardData.setData("text/html",data.html);
+    try { event.clipboardData.setData("application/x-anthinh-cell",data.marker); } catch { /* HTML marker is the fallback */ }
+    setClipboardHint(cut ? "Đã cắt; ô nguồn chỉ bị xóa khi dán thành công." : "Đã sao chép tem và định dạng.");
+  }
+  function markerFromHtml(html: string) {
+    return new DOMParser().parseFromString(html,"text/html").querySelector("table[data-anthinh-clipboard]")?.getAttribute("data-anthinh-clipboard") ?? undefined;
+  }
+  async function menuCopy(indices: number[], cut: boolean) {
+    const data=makeClipboard(indices,cut);
+    setMenu(undefined);
+    try {
+      if (typeof ClipboardItem === "undefined" || !navigator.clipboard?.write) throw new Error("clipboard unavailable");
+      await navigator.clipboard.write([new ClipboardItem({"text/plain":new Blob([data.text],{type:"text/plain"}),"text/html":new Blob([data.html],{type:"text/html"})})]);
+      setClipboardHint(cut ? "Đã cắt tem. Dán để di chuyển." : "Đã sao chép tem và định dạng.");
+    } catch { setClipboardHint("Đã sao chép nội bộ. Dùng menu ‘Dán tem đã sao chép’ để dán đầy đủ định dạng."); }
+  }
+  function pasteExternal(start: number, text:string, html:string, editing=false) {
+    if (isGridClipboard(text,html)) {
+      const table=html ? new DOMParser().parseFromString(html,"text/html").querySelector("table") : null;
+      const rows=table ? Array.from(table.rows).map(row=>Array.from(row.cells).map(cell=>{cell.querySelectorAll("br").forEach(br=>br.replaceWith(document.createTextNode("\n")));return cell.textContent??"";})) : text.replace(/\r\n?/g,"\n").replace(/\n$/,"").split("\n").map(r=>r.split("\t"));
+      latestPaste.current.onPasteGrid(start,rows);
+    } else if (editing) insertText(start,text);
+    else latestPaste.current.onPasteGrid(start,[[text]]);
+  }
+  async function menuPaste(start: number, contentOnly: boolean) {
+    setMenu(undefined);
+    try {
+      if (!navigator.clipboard?.read) throw new Error("clipboard unavailable");
+      const items=await navigator.clipboard.read();
+      const item=items[0]; if(!item) return;
+      const html=item.types.includes("text/html") ? await (await item.getType("text/html")).text() : "";
+      const text=item.types.includes("text/plain") ? await (await item.getType("text/plain")).text() : "";
+      if (!mounted.current) return;
+      const marker=markerFromHtml(html);
+      if (!marker || !latestPaste.current.onPasteRich(marker,start,contentOnly)) pasteExternal(start,text,html);
+    } catch { setClipboardHint("Không đọc được clipboard. Dùng Ctrl+V hoặc ‘Dán tem đã sao chép’."); }
   }
 
   function reportTextSelection(
@@ -624,6 +716,8 @@ export function SheetCanvas({
     clearPersistentHighlight = false
   ) {
     setSelectionCancelled(false);
+    const dom = window.getSelection();
+    if (!dom?.anchorNode || !dom.focusNode || !editor.contains(dom.anchorNode) || !editor.contains(dom.focusNode)) return;
     const selection = readEditorSelection(editor);
     onTextSelection(index, selection.start, selection.end);
     if (clearPersistentHighlight && showTextSelection) {
@@ -632,54 +726,148 @@ export function SheetCanvas({
     }
   }
 
+  // The sheet is normally scrolled by the document, but can also live inside
+  // a height-constrained scroll area. Work in viewport coordinates in both cases.
+  function fillScrollBounds() {
+    const stage = stageRef.current;
+    const grid = stage?.querySelector<HTMLElement>(".label-grid");
+    if (!stage || !grid) return;
+    const area = stage.closest<HTMLElement>(".sheet-scroll-area");
+    const areaRect = area?.getBoundingClientRect();
+    const topbar = stage.closest(".app-shell")?.querySelector<HTMLElement>(".topbar");
+    const top = Math.max(0, areaRect?.top ?? 0, topbar?.getBoundingClientRect().bottom ?? 0);
+    const bottom = Math.min(window.innerHeight, areaRect?.bottom ?? window.innerHeight);
+    const rect = grid.getBoundingClientRect();
+    if (bottom <= top || rect.width <= 0 || rect.height <= 0) return;
+    return { grid, rect, area, top, bottom };
+  }
+
+  function fillEdgeSpeed(x: number, y: number, bounds: NonNullable<ReturnType<typeof fillScrollBounds>>) {
+    const { rect, top, bottom } = bounds;
+    // Ignore the sidebar and dragging far outside the sheet. Keep a small margin
+    // for the handle on the edge of the last column.
+    if (x < rect.left - 12 || x > rect.right + 12 || y < top - 32 || y > bottom + 32) return 0;
+    const edge = Math.min(72, (bottom - top) / 3);
+    const direction = y < top + edge ? -1 : y > bottom - edge ? 1 : 0;
+    if (!direction) return 0;
+    const depth = direction < 0 ? top + edge - y : y - (bottom - edge);
+    // CSS pixels per second; quadratic acceleration near the edge.
+    return direction * (100 + 1100 * Math.min(1, depth / edge) ** 2);
+  }
+
+  function fillDestination(x: number, y: number) {
+    const bounds = fillScrollBounds();
+    if (!bounds) return null;
+    const { grid, rect, top, bottom } = bounds;
+    if (x < rect.left - 12 || x > rect.right + 12) return null;
+    const edge = fillEdgeSpeed(x, y, bounds);
+    const visibleTop = Math.max(rect.top, top);
+    const visibleBottom = Math.min(rect.bottom, bottom);
+    if (visibleBottom <= visibleTop) return null;
+    if (!edge && (y < visibleTop || y >= visibleBottom || x < rect.left || x >= rect.right)) return null;
+    // At the edge (including over the sticky toolbar), use the visible grid
+    // boundary rather than the captured pointer's event target. In paper gaps,
+    // use the nearest row/column so the preview does not flicker or disappear.
+    const hitX = Math.max(rect.left + 0.5, Math.min(rect.right - 0.5, x));
+    const hitY = Math.max(visibleTop + 0.5, Math.min(visibleBottom - 0.5, y));
+    const hit = document.elementFromPoint(hitX, hitY)?.closest<HTMLElement>("[data-cell-index]");
+    if (hit && grid.contains(hit)) {
+      const index = Number(hit.dataset.cellIndex);
+      if (Number.isInteger(index) && index >= 0 && index < cells.length) return index;
+    }
+    const first = grid.firstElementChild?.getBoundingClientRect();
+    if (!first) return null;
+    const colStep = template.cols > 1 ? (rect.width - first.width) / (template.cols - 1) : first.width;
+    const rowStep = template.rows > 1 ? (rect.height - first.height) / (template.rows - 1) : first.height;
+    const col = Math.max(0, Math.min(template.cols - 1, Math.round((hitX - first.left - first.width / 2) / colStep)));
+    const row = Math.max(0, Math.min(template.rows - 1, Math.round((hitY - first.top - first.height / 2) / rowStep)));
+    const index = row * template.cols + col;
+    return Number.isInteger(index) && index >= 0 && index < cells.length ? index : null;
+  }
+
+  function refreshFillPreview() {
+    const drag = fillDrag.current;
+    if (!drag?.started) return;
+    const destinationIndex = fillDestination(drag.x, drag.y);
+    if (previewDestination.current === destinationIndex) return;
+    previewDestination.current = destinationIndex;
+    if (destinationIndex === null) {
+      setFillPreview(undefined);
+      return;
+    }
+    const plan = createFillHandlePlan(drag.sourceIndices, destinationIndex, template);
+    setFillPreview(plan.updates.length ? {
+      sourceIndices: drag.sourceIndices,
+      targetIndices: plan.updates.map(({ index }) => index)
+    } : undefined);
+  }
+
+  function stopFillScroll() {
+    if (fillScrollFrame.current !== null) cancelAnimationFrame(fillScrollFrame.current);
+    fillScrollFrame.current = null;
+    fillScrollTime.current = null;
+  }
+
+  function cancelFillDrag() {
+    const drag = fillDrag.current;
+    fillDrag.current = undefined;
+    stopFillScroll();
+    previewDestination.current = null;
+    setFillPreview(undefined);
+    if (drag?.handle.hasPointerCapture(drag.pointerId)) drag.handle.releasePointerCapture(drag.pointerId);
+  }
+
+  function runFillScroll(now: number) {
+    fillScrollFrame.current = null;
+    const drag = fillDrag.current;
+    if (!drag?.started) return;
+    const bounds = fillScrollBounds();
+    const elapsed = Math.min(40, Math.max(0, now - (fillScrollTime.current ?? now - 16)));
+    fillScrollTime.current = now;
+    if (bounds) {
+      const speed = fillEdgeSpeed(drag.x, drag.y, bounds);
+      if (speed) {
+        const delta = Math.sign(speed) * Math.max(1, Math.round(Math.abs(speed) * elapsed / 1000));
+        const area = bounds.area;
+        // Prefer an actual inner vertical scroller; fall back to page scrolling
+        // when it has no scroll range or has reached its boundary.
+        let consumed = 0;
+        if (area && area.scrollHeight > area.clientHeight + 1) {
+          const before = area.scrollTop;
+          area.scrollTop += delta;
+          consumed = area.scrollTop - before;
+        }
+        const remaining = delta - consumed;
+        if (remaining && document.scrollingElement) document.scrollingElement.scrollTop += remaining;
+      }
+    }
+    // Re-hit-test after scrolling, even if the pointer has not moved at all.
+    refreshFillPreview();
+    fillScrollFrame.current = requestAnimationFrame(runFillScroll);
+  }
+
   function updateFillPreview(event: ReactPointerEvent<HTMLButtonElement>) {
     const drag = fillDrag.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
+    drag.x = event.clientX;
+    drag.y = event.clientY;
     if (!drag.started) {
-      const deltaX = event.clientX - drag.startX;
-      const deltaY = event.clientY - drag.startY;
+      const deltaX = drag.x - drag.startX;
+      const deltaY = drag.y - drag.startY;
       if (deltaX * deltaX + deltaY * deltaY < 36) return;
       drag.started = true;
     }
-
-    const target = document
-      .elementFromPoint(event.clientX, event.clientY)
-      ?.closest<HTMLElement>("[data-cell-index]");
-    const destinationIndex = Number(target?.dataset.cellIndex);
-    if (!Number.isInteger(destinationIndex)) {
-      previewDestination.current = null;
-      setFillPreview(undefined);
-      return;
-    }
-    if (previewDestination.current === destinationIndex) return;
-    previewDestination.current = destinationIndex;
-
-    const plan = createFillHandlePlan(drag.sourceIndices, destinationIndex, template);
-    if (!plan.updates.length) {
-      setFillPreview(undefined);
-      return;
-    }
-    setFillPreview({
-      sourceIndices: drag.sourceIndices,
-      targetIndices: plan.updates.map(({ index }) => index)
-    });
+    refreshFillPreview();
+    if (fillScrollFrame.current === null) fillScrollFrame.current = requestAnimationFrame(runFillScroll);
   }
 
   function finishFillDrag(event: ReactPointerEvent<HTMLButtonElement>) {
     const drag = fillDrag.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
     updateFillPreview(event);
-    fillDrag.current = undefined;
-    setFillPreview(undefined);
-    previewDestination.current = null;
-    if (!drag.started) return;
-
-    const target = document
-      .elementFromPoint(event.clientX, event.clientY)
-      ?.closest<HTMLElement>("[data-cell-index]");
-    const destinationIndex = Number(target?.dataset.cellIndex);
-    if (!Number.isInteger(destinationIndex)) return;
-
+    const destinationIndex = previewDestination.current;
+    cancelFillDrag();
+    if (!drag.started || destinationIndex === null) return;
     const plan = createFillHandlePlan(drag.sourceIndices, destinationIndex, template);
     if (!plan.updates.length) return;
     onFillHandle(drag.sourceIndices, destinationIndex);
@@ -691,37 +879,50 @@ export function SheetCanvas({
     onSelect(plan.selectionEnd);
   }
 
-  function handlePaste(event: ClipboardEvent<HTMLDivElement>, startIndex: number) {
-    const pasted = event.clipboardData.getData("text/plain");
-    const html = event.clipboardData.getData("text/html");
-    event.preventDefault();
-    if (isGridClipboard(pasted, html)) {
-      const table = html
-        ? new DOMParser().parseFromString(html, "text/html").querySelector("table")
-        : null;
-      const htmlRows = table
-        ? Array.from(table.rows).map((row) =>
-            Array.from(row.cells).map((cell) => {
-              const copy = cell.cloneNode(true) as HTMLTableCellElement;
-              copy.querySelectorAll("br").forEach((lineBreak) =>
-                lineBreak.replaceWith(document.createTextNode("\n"))
-              );
-              return copy.textContent ?? "";
-            })
-          )
-        : undefined;
-      const rows = htmlRows ?? pasted
-        .replace(/\r\n/g, "\n")
-        .replace(/\r/g, "\n")
-        .replace(/\n$/, "")
-        .split("\n")
-        .map((row) => row.split("\t"));
-      onPasteGrid(startIndex, rows);
-      return;
-    }
+  useLayoutEffect(() => {
+    const escape = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape" && fillDrag.current) {
+        event.preventDefault();
+        cancelFillDrag();
+      }
+    };
+    const blur = () => { if (fillDrag.current) cancelFillDrag(); };
+    const visibility = () => { if (document.hidden) blur(); };
+    window.addEventListener("keydown", escape);
+    window.addEventListener("blur", blur);
+    document.addEventListener("visibilitychange", visibility);
+    return () => {
+      const drag = fillDrag.current;
+      fillDrag.current = undefined;
+      stopFillScroll();
+      previewDestination.current = null;
+      if (drag?.handle.hasPointerCapture(drag.pointerId)) drag.handle.releasePointerCapture(drag.pointerId);
+      window.removeEventListener("keydown", escape);
+      window.removeEventListener("blur", blur);
+      document.removeEventListener("visibilitychange", visibility);
+    };
+  }, [projectIdentity, template.id, template.cols, template.rows, calibrationMode]);
 
-    insertText(startIndex, pasted);
+  useEffect(() => { setFillPreview(undefined); }, [projectIdentity, template.id, template.cols, template.rows, calibrationMode]);
+
+  function handlePaste(event: ClipboardEvent<HTMLDivElement>, startIndex: number) {
+    const pasted=event.clipboardData.getData("text/plain"), html=event.clipboardData.getData("text/html");
+    event.preventDefault();
+    if (editingIndex !== startIndex) {
+      const marker=event.clipboardData.getData("application/x-anthinh-cell") || markerFromHtml(html);
+      if (marker && onPasteRich(marker,startIndex,false)) return;
+    }
+    pasteExternal(startIndex,pasted,html,editingIndex === startIndex);
   }
+
+  useEffect(()=> {
+    if (!menu) return;
+    const close=(e:PointerEvent)=> { if (!(e.target instanceof Element) || !e.target.closest(".label-context-menu")) setMenu(undefined); };
+    const escape=(e:globalThis.KeyboardEvent)=>{if(e.key==="Escape") setMenu(undefined);};
+    document.addEventListener("pointerdown",close); document.addEventListener("keydown",escape);
+    return ()=>{document.removeEventListener("pointerdown",close);document.removeEventListener("keydown",escape);};
+  },[menu]);
+  useEffect(()=>{if(!clipboardHint)return;const id=window.setTimeout(()=>setClipboardHint(""),4500);return()=>window.clearTimeout(id);},[clipboardHint]);
 
   const gridStyle = {
     left: `calc(${template.marginLeft}mm + ${offsetX}mm)`,
@@ -776,7 +977,17 @@ export function SheetCanvas({
   }, [selectedIndex, onCellSelectionChange, onTextSelection]);
 
   return (
-    <div className="sheet-stage" style={stageStyle}>
+    <div ref={stageRef} className="sheet-stage" style={stageStyle}>
+      {menu && createPortal(<div className="label-context-menu no-print" role="menu" style={{left:Math.max(4,Math.min(menu.x,window.innerWidth-238)),top:Math.max(4,Math.min(menu.y,window.innerHeight-260))}}>
+        <button role="menuitem" onClick={()=>void menuCopy(menu.indices,true)}>Cắt <small>Ctrl+X</small></button>
+        <button role="menuitem" onClick={()=>void menuCopy(menu.indices,false)}>Sao chép <small>Ctrl+C</small></button>
+        <button role="menuitem" onClick={()=>void menuPaste(menu.index,false)}>Dán <small>Ctrl+V</small></button>
+        <button role="menuitem" onClick={()=>void menuPaste(menu.index,true)}>Dán chỉ nội dung</button>
+        <button role="menuitem" onClick={()=>{if(!onPasteRich(undefined,menu.index,false))setClipboardHint("Chưa sao chép tem.");setMenu(undefined);}}>Dán tem đã sao chép</button>
+        <hr/><button role="menuitem" onClick={()=>{onClearCells(menu.indices,false);setMenu(undefined);}}>Xóa nội dung <small>Delete</small></button>
+        <button role="menuitem" onClick={()=>{onClearCells(menu.indices,true);setMenu(undefined);}}>Xóa nội dung và định dạng</button>
+      </div>,document.body)}
+      {clipboardHint && createPortal(<div className="label-clipboard-hint no-print" role="status">{clipboardHint}</div>,document.body)}
       <div className={`sheet-page${calibrationMode ? " is-calibration" : ""}${template.id === "tem-thung" ? " tem-thung-print-borders" : ""}`}>
         <div className="calibration-sheet" aria-hidden="true">
           <strong>Tomy Studio — A4 printer calibration</strong>
@@ -858,6 +1069,7 @@ export function SheetCanvas({
                 key={index}
                 data-cell-index={index}
                 onMouseDown={(event) => {
+                  if (event.button !== 0) return;
                   const startedInEdit = editingIndex === index;
                   const enterEditOnClick =
                     !startedInEdit &&
@@ -881,7 +1093,15 @@ export function SheetCanvas({
                   selectCell(index, event.shiftKey);
                 }}
                 onMouseEnter={(event) => handleCellMouseEnter(index, event.buttons)}
-                onMouseUp={(event) => handleCellMouseUp(index, event)}
+                onMouseUp={(event) => { if(event.button===0) handleCellMouseUp(index, event); }}
+                onContextMenu={event=>{
+                  if(editingIndex===index) return;
+                  event.preventDefault(); event.stopPropagation();
+                  const indices=selectionSet.has(index)?selectionIndices:[index];
+                  if(!selectionSet.has(index)) selectCell(index);
+                  setEditingIndex(undefined);setShowTextSelection(false);onTextSelection(index,0,0);
+                  setMenu({x:event.clientX,y:event.clientY,index,indices});
+                }}
               >
                 <div
                   ref={(element) => {
@@ -911,7 +1131,10 @@ export function SheetCanvas({
                     }
                   }}
                   onBlur={() => setShowTextSelection(true)}
+                  onCompositionStart={()=>{composing.current=true;}}
+                  onCompositionEnd={event=>{composing.current=false;const editor=event.currentTarget;const value=readEditorText(editor);const sel=readEditorSelection(editor);const caret=Math.min(sel.start,sel.end);pendingSelection.current={index,start:caret,end:caret};onChange(index,value,caret);onTextSelection(index,caret,caret);}}
                   onInput={(event) => {
+                    if(composing.current) return;
                     const editor = event.currentTarget;
                     const value = readEditorText(editor);
                     const selection = readEditorSelection(editor);
@@ -922,10 +1145,11 @@ export function SheetCanvas({
                     onChange(index, value, caret);
                   }}
                   onKeyDown={(event) => handleKeyDown(event, index)}
-                  onKeyUp={(event) => reportTextSelection(index, event.currentTarget, true)}
+                  onKeyUp={(event) => { if(editingIndex===index && !composing.current) reportTextSelection(index, event.currentTarget, true); }}
                   onDoubleClick={(event) => reportTextSelection(index, event.currentTarget, true)}
-                  onContextMenu={(event) => reportTextSelection(index, event.currentTarget, true)}
-                  onCopy={handleCopy}
+                  onContextMenu={(event) => { if(editingIndex===index) reportTextSelection(index, event.currentTarget, true); }}
+                  onCopy={event=>handleCopy(event)}
+                  onCut={event=>handleCopy(event,true)}
                   onPaste={(event) => handlePaste(event, index)}
                   onDrop={(event) => {
                     event.preventDefault();
@@ -935,11 +1159,11 @@ export function SheetCanvas({
                   spellCheck={false}
                   dangerouslySetInnerHTML={{
                     __html:
-                      cellLineAlignments[index]
+                      (cellLineAlignments[index] || cellFormat.lineScales || (cellFormat.verticalScale ?? 100) !== 100)
                         ? renderAlignedTextRunsHtml(
                           textRuns,
                           cellFormat,
-                          cellLineAlignments[index],
+                          cellLineAlignments[index] ?? {},
                           editingIndex !== index ? highlightRange : undefined
                         )
                         : `<div>${renderTextRunsHtml(textRuns, cellFormat, highlightRange)}</div>`
@@ -954,6 +1178,7 @@ export function SheetCanvas({
                     onMouseDown={(event) => event.stopPropagation()}
                     onMouseUp={(event) => event.stopPropagation()}
                     onPointerDown={(event) => {
+                      if (event.button !== 0 || !event.isPrimary || fillDrag.current) return;
                       event.preventDefault();
                       event.stopPropagation();
                       fillDrag.current = {
@@ -961,6 +1186,9 @@ export function SheetCanvas({
                         sourceIndices: [...selectionIndices],
                         startX: event.clientX,
                         startY: event.clientY,
+                        x: event.clientX,
+                        y: event.clientY,
+                        handle: event.currentTarget,
                         started: false
                       };
                       previewDestination.current = null;
@@ -969,10 +1197,11 @@ export function SheetCanvas({
                     }}
                     onPointerMove={updateFillPreview}
                     onPointerUp={finishFillDrag}
-                    onPointerCancel={() => {
-                      fillDrag.current = undefined;
-                      previewDestination.current = null;
-                      setFillPreview(undefined);
+                    onPointerCancel={(event) => {
+                      if (fillDrag.current?.pointerId === event.pointerId) cancelFillDrag();
+                    }}
+                    onLostPointerCapture={(event) => {
+                      if (fillDrag.current?.pointerId === event.pointerId) cancelFillDrag();
                     }}
                   />
                 )}

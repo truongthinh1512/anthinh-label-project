@@ -188,3 +188,13 @@ describe("label editor operations", () => {
     })).toBe(false);
   });
 });
+
+
+describe("vertical scaling line mappings", () => {
+  it("moves line scale overrides when inserting a logical line", () => {
+    expect(reconcileLineAlignments("first\nsecond", "first\nnew\nsecond", {0: 200, 1: 150})).toEqual({0: 200, 2: 150});
+  });
+  it("removes obsolete line scale overrides when deleting a line", () => {
+    expect(reconcileLineAlignments("first\nsecond\nthird", "first\nthird", {0: 200, 1: 175, 2: 150})).toEqual({0: 200, 1: 150});
+  });
+});

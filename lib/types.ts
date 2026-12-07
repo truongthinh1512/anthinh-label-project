@@ -19,6 +19,10 @@ export type TextFormat = {
   align: "left" | "center" | "right" | "justify";
   verticalAlign: "top" | "middle" | "bottom";
   lineSpacing: number;
+  /** Percent of natural glyph height; absent means 100. */
+  verticalScale?: number;
+  /** Logical line overrides, stored with cell formatting. */
+  lineScales?: Record<number, number>;
 };
 
 export type CellLineAlignments = Record<number, Record<number, TextFormat["align"]>>;

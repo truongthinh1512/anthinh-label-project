@@ -25,11 +25,11 @@ export function getSelectedLineIndices(text: string, start: number, end: number)
   return [...selected];
 }
 
-export function reconcileLineAlignments(
+export function reconcileLineAlignments<T>(
   oldValue: string,
   newValue: string,
-  alignments: Record<number, TextFormat["align"]>
-): Record<number, TextFormat["align"]> | undefined {
+  alignments: Record<number, T>
+): Record<number, T> | undefined {
   const oldLines = oldValue.split("\n");
   const newLines = newValue.split("\n");
   if (oldLines.length === newLines.length) return alignments;
@@ -52,7 +52,7 @@ export function reconcileLineAlignments(
     suffixLength += 1;
   }
 
-  const next: Record<number, TextFormat["align"]> = {};
+  const next: Record<number, T> = {};
   Object.entries(alignments).forEach(([lineIndex, alignment]) => {
     const oldIndex = Number(lineIndex);
     let nextIndex: number | undefined;

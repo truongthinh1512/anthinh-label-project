@@ -93,7 +93,14 @@ export async function listDriveEntries(token: string, folderId: string): Promise
   for (let index = 0; index < projectEntries.length; index += 6) {
     const batch = projectEntries.slice(index, index + 6);
     const names = await Promise.all(
-      batch.map(async (entry) => [entry.id, await loadDriveProjectTemplateName(token, entry.id)] as const)
+      batch.map(async (entry) => {
+        try {
+          return [entry.id, await loadDriveProjectTemplateName(token, entry.id)] as const;
+        } catch (error) {
+          if (error instanceof Error && error.message.includes("(401)")) throw error;
+          return [entry.id, undefined] as const;
+        }
+      })
     );
     for (const [id, name] of names) templateNames.set(id, name);
   }
@@ -149,11 +156,12 @@ export async function saveDriveProject(
   token: string,
   folderId: string,
   project: LabelProject,
-  fileId?: string
+  fileId?: string,
+  contentOnly = false
 ): Promise<DriveProjectFile> {
   const boundary = `tomy_${Date.now()}_${Math.random().toString(16).slice(2)}`;
   const metadata = fileId
-    ? { name: ensureJsonExtension(project.name) }
+    ? (contentOnly ? {} : { name: ensureJsonExtension(project.name) })
     : {
         name: ensureJsonExtension(project.name),
         mimeType: "application/json",
@@ -171,8 +179,8 @@ export async function saveDriveProject(
     `--${boundary}--`
   ].join("\r\n");
   const endpoint = fileId
-    ? `${UPLOAD_API}/files/${encodeURIComponent(fileId)}?uploadType=multipart`
-    : `${UPLOAD_API}/files?uploadType=multipart`;
+    ? `${UPLOAD_API}/files/${encodeURIComponent(fileId)}?uploadType=multipart&fields=id,name,modifiedTime`
+    : `${UPLOAD_API}/files?uploadType=multipart&fields=id,name,modifiedTime`;
   return driveRequest<DriveProjectFile>(token, endpoint, {
     method: fileId ? "PATCH" : "POST",
     headers: { "Content-Type": `multipart/related; boundary=${boundary}` },
@@ -180,22 +188,77 @@ export async function saveDriveProject(
   });
 }
 
+export async function getDriveProjectMetadata(token: string, fileId: string): Promise<DriveProjectFile & { trashed?: boolean; version?: string }> {
+  return driveRequest(token, `${DRIVE_API}/files/${encodeURIComponent(fileId)}?fields=id,name,modifiedTime,trashed,version`);
+}
+
 export async function renameDriveProject(
   token: string,
   fileId: string,
-  name: string
+  name: string,
+  isFolder = false
 ): Promise<void> {
   await driveRequest(token, `${DRIVE_API}/files/${encodeURIComponent(fileId)}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name: ensureJsonExtension(name) })
+    body: JSON.stringify({ name: isFolder ? name.trim() : ensureJsonExtension(name) })
   });
+}
+
+export async function folderHasChildren(token: string, folderId: string): Promise<boolean> {
+  const query = encodeURIComponent(`'${folderId}' in parents and trashed=false`);
+  let pageToken: string | undefined;
+  do {
+    const page: { files: { id: string }[]; nextPageToken?: string } = await driveRequest(
+      token,
+      `${DRIVE_API}/files?q=${query}&fields=nextPageToken,files(id)&pageSize=1${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ""}`
+    );
+    if (!Array.isArray(page.files)) throw new Error("Không thể kiểm tra nội dung thư mục.");
+    if (page.files.length) return true;
+    pageToken = page.nextPageToken;
+  } while (pageToken);
+  return false;
 }
 
 export async function deleteDriveProject(token: string, fileId: string): Promise<void> {
   await driveRequest(token, `${DRIVE_API}/files/${encodeURIComponent(fileId)}`, {
-    method: "DELETE"
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ trashed: true })
   });
+}
+
+export function normalizeDriveSearch(value: string): string {
+  return value.trim().toLowerCase().normalize("NFD").replace(/\p{M}/gu, "").replace(/đ/g, "d");
+}
+
+export function visibleDriveName(entry: DriveEntry): string {
+  return entry.mimeType === FOLDER_MIME_TYPE ? entry.name : entry.name.replace(/\.json$/i, "");
+}
+
+export function filterDriveEntries(entries: DriveEntry[], query: string): DriveEntry[] {
+  const normalized = normalizeDriveSearch(query);
+  return entries.filter((entry) => normalizeDriveSearch(visibleDriveName(entry)).includes(normalized));
+}
+
+export function driveNameExists(entries: DriveEntry[], name: string, isFolder: boolean, exceptId?: string): boolean {
+  const key = name.trim().normalize("NFC").toLowerCase();
+  return entries.some((entry) => entry.id !== exceptId &&
+    (entry.mimeType === FOLDER_MIME_TYPE) === isFolder &&
+    visibleDriveName(entry).trim().normalize("NFC").toLowerCase() === key);
+}
+
+export function duplicateProjectName(entries: DriveEntry[], source: DriveEntry): string {
+  const base = `${visibleDriveName(source)} - Bản sao`;
+  let name = base;
+  let suffix = 2;
+  while (driveNameExists(entries, name, false)) name = `${base} (${suffix++})`;
+  return name;
+}
+
+export function duplicateProjectSnapshot(source: LabelProject, name: string, updatedAt: string): LabelProject {
+  const copy = JSON.parse(JSON.stringify(source)) as LabelProject;
+  return { ...copy, name, updatedAt };
 }
 
 export function ensureJsonExtension(name: string): string {

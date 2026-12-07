@@ -2081,3 +2081,29 @@ kbd {
     box-shadow: none !important;
   }
 }
+
+/* Drive browser: local search and file actions */
+.drive-search-bar { display: flex; align-items: center; gap: 8px; padding: 8px 18px; border-bottom: 1px solid #dfe5ed; }
+.drive-search-bar input { flex: 1; min-width: 0; height: 32px; border: 1px solid #cbd5e1; border-radius: 5px; padding: 0 8px; font: inherit; }
+.drive-search-bar > span { white-space: nowrap; color: #607087; font-size: 10px; }
+.drive-row-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 4px; }
+@media screen and (max-width: 600px) {
+  .drive-file-row { flex-wrap: wrap; }
+  .drive-row-actions { margin-left: auto; }
+  .drive-search-bar { flex-wrap: wrap; }
+}
+
+/* WF02–06: editor controls, context menu, and reserved scaled line height. */
+.vertical-scale-control { display: inline-flex; align-items:center; gap:3px; font-size:11px; }
+.vertical-scale-control select { min-width:58px; }
+.drive-sync-status { display:block; margin-top:6px; color:#52627a; font-size:11px; overflow-wrap:anywhere; }
+.label-text-lines:has(.label-scaled-line) { max-height:none; overflow:visible; }
+.label-scaled-line { min-height:0; position:relative; }
+.label-scaled-inner { width:100%; transform-origin:top left; min-height:1em; overflow-wrap:anywhere; }
+.label-context-menu { position:fixed; width:230px; max-width:calc(100vw - 8px); z-index:2000; background:#fff; color:#17263d; box-shadow:0 6px 24px #1a2c4a30; border:1px solid #d5dce6; border-radius:8px; padding:5px; }
+.label-context-menu button { display:flex; justify-content:space-between; align-items:center; width:100%; padding:7px 9px; background:transparent; border:0; text-align:left; border-radius:4px; font-size:12px; cursor:pointer; }
+.label-context-menu button:hover,.label-context-menu button:focus-visible { background:#eaf0fb; }
+.label-context-menu small { color:#64748b; }
+.label-context-menu hr { border:0; border-top:1px solid #e2e8f0; margin:4px; }
+.label-clipboard-hint { position:fixed; bottom:16px; left:50%; transform:translateX(-50%); z-index:2001; max-width:90vw; padding:9px 15px; color:#fff; background:#26364d; border-radius:6px; font-size:12px; }
+@media print { .label-context-menu,.label-clipboard-hint { display:none!important; } }
