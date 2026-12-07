@@ -119,6 +119,29 @@ export async function listDriveEntries(token: string, folderId: string): Promise
     });
 }
 
+
+/** Find one exact, non-trashed child without downloading unrelated label contents. */
+export async function findUniqueDriveChild(
+  token: string, parentId: string, name: string, folder: boolean
+): Promise<DriveEntry | undefined> {
+  const escape = (value: string) => value.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+  const query = `'${escape(parentId)}' in parents and name='${escape(name)}' and trashed=false and mimeType${folder ? "=" : "!="}'${FOLDER_MIME_TYPE}'`;
+  let pageToken: string | undefined;
+  let found: DriveEntry | undefined;
+  do {
+    const page = await driveRequest<{ files: DriveEntry[]; nextPageToken?: string }>(
+      token,
+      `${DRIVE_API}/files?q=${encodeURIComponent(query)}&fields=nextPageToken,files(id,name,mimeType)&pageSize=100${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ""}`
+    );
+    for (const entry of page.files) {
+      if (found && found.id !== entry.id) throw new Error(`Có nhiều mục "${name}" trên Drive. Vui lòng giữ lại một mục duy nhất.`);
+      found = entry;
+    }
+    pageToken = page.nextPageToken;
+  } while (pageToken);
+  return found;
+}
+
 export async function createDriveFolder(
   token: string,
   parentFolderId: string,

@@ -2107,3 +2107,12 @@ kbd {
 .label-context-menu hr { border:0; border-top:1px solid #e2e8f0; margin:4px; }
 .label-clipboard-hint { position:fixed; bottom:16px; left:50%; transform:translateX(-50%); z-index:2001; max-width:90vw; padding:9px 15px; color:#fff; background:#26364d; border-radius:6px; font-size:12px; }
 @media print { .label-context-menu,.label-clipboard-hint { display:none!important; } }
+
+
+/* New label creation: paper and optional read-only Drive sample. */
+.sample-create-form { flex-wrap: wrap; }
+.sample-create-form > input { flex: 1 1 180px; }
+.sample-paper-field, .sample-use-field { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; font-size: 11px; color: #35465d; }
+.sample-paper-field select { height: 30px; max-width: 180px; border: 1px solid #cbd5e1; border-radius: 5px; background: white; color: #35465d; padding: 0 6px; font: inherit; }
+.sample-use-field input[type="checkbox"] { flex: none; width: 15px; min-width: 15px; height: 15px; margin: 0; padding: 0; accent-color: #2563eb; }
+.sample-create-hint { flex-basis: 100%; color: #52637a; font-size: 10px; }

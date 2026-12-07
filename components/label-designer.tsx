@@ -24,6 +24,7 @@ import {
 } from "@/lib/drive";
 import { createEmptyCells, EMPTY_TEMPLATE, templateFitsA4, TOMY_TEMPLATES } from "@/lib/templates";
 import { DEFAULT_FORMAT, FONT_FAMILIES } from "@/lib/types";
+import { LABEL_SAMPLE_FOLDER, sampleFileName, loadLabelSample, createLabelFromSample } from "@/lib/label-presets";
 import {
   createFillHandlePlan,
   createPastePlan,
@@ -343,17 +344,27 @@ export function LabelDesigner() {
   const [token, setToken] = useState<string>();
   const [driveFiles, setDriveFiles] = useState<DriveEntry[]>([]);
   const [driveSearch, setDriveSearch] = useState("");
-  const filteredDriveFiles = useMemo(() => filterDriveEntries(driveFiles, driveSearch), [driveFiles, driveSearch]);
   const [duplicateSource, setDuplicateSource] = useState<DriveEntry>();
   const [duplicateName, setDuplicateName] = useState("");
   const driveActionLock = useRef(false);
   const [driveFolderId, setDriveFolderId] = useState<string>();
   const [driveFolderPath, setDriveFolderPath] = useState<DriveFolderCrumb[]>([]);
+  // Samples are maintained by the administrator on Drive, not edited as customer files.
+  const visibleDriveFiles = useMemo(() => driveFolderPath.length === 1
+    ? driveFiles.filter(entry => !(entry.mimeType === DRIVE_FOLDER_MIME_TYPE && entry.name === LABEL_SAMPLE_FOLDER))
+    : driveFiles, [driveFiles, driveFolderPath.length]);
+  const filteredDriveFiles = useMemo(() => filterDriveEntries(visibleDriveFiles, driveSearch), [visibleDriveFiles, driveSearch]);
   const [driveModalOpen, setDriveModalOpen] = useState(true);
   const [unsavedPromptOpen, setUnsavedPromptOpen] = useState(false);
   const [folderNameDraft, setFolderNameDraft] = useState("");
   const [folderCreatorOpen, setFolderCreatorOpen] = useState(false);
   const [newProjectNameDraft, setNewProjectNameDraft] = useState("");
+  const [newProjectTemplate, setNewProjectTemplate] = useState<LabelTemplate>(TOMY_TEMPLATES[0]);
+  const [useLabelSample, setUseLabelSample] = useState(true);
+  const newProjectPaperOptions = useMemo(() => [
+    ...TOMY_TEMPLATES, ...presets.filter(p => !TOMY_TEMPLATES.some(t => t.id === p.id)),
+    ...(!TOMY_TEMPLATES.some(t => t.id === template.id) && !presets.some(p => p.id === template.id) ? [template] : [])
+  ], [presets, template]);
   const [projectCreatorOpen, setProjectCreatorOpen] = useState(false);
   const [renameId, setRenameId] = useState<string>();
   const [renameValue, setRenameValue] = useState("");
@@ -1667,20 +1678,18 @@ export function LabelDesigner() {
     }
     driveActionLock.current = true;
     setBusy(true);
-    const freshProject: LabelProject = {
-      schemaVersion: 1,
-      name,
-      template,
-      offsetX: 0,
-      offsetY: 0,
-      cells: createEmptyCells(template),
-      cellLineAlignments: {},
-      format: DEFAULT_FORMAT,
-      cellFormats: {},
-      cellTextRuns: {},
-      updatedAt: new Date().toISOString()
-    };
     try {
+      const selectedPaper = structuredClone(newProjectTemplate);
+      let sample: LabelProject | undefined;
+      if (useLabelSample) {
+        const rootId = driveFolderPath[0]?.id;
+        if (!rootId) throw new Error("Không xác định được thư mục gốc để đọc tem mẫu.");
+        sample = await loadLabelSample(token, rootId, selectedPaper);
+        if (!isValidProject(sample) || sample.cells.length > 800 || !templateFitsA4(sample.template, sample.offsetX, sample.offsetY)) {
+          throw new Error("Tem mẫu không hợp lệ hoặc vượt giới hạn khổ giấy. Hãy liên hệ người quản trị.");
+        }
+      }
+      const freshProject = createLabelFromSample(name, selectedPaper, sample);
       const saved = await saveDriveProject(token, driveFolderId, freshProject);
       savedDriveProjectRef.current = freshProject;
       setSavedDriveSnapshot(projectSnapshot(freshProject));
@@ -1695,23 +1704,28 @@ export function LabelDesigner() {
       setCurrentFileName(saved.name);
       setTemplate(freshProject.template);
       setCells(freshProject.cells);
-      setCellLineAlignments({});
-      setFormat(DEFAULT_FORMAT);
-      setCellFormats({});
-      setCellTextRuns({});
-      setOffsetX(0);
-      setOffsetY(0);
+      setCellLineAlignments(freshProject.cellLineAlignments ?? {});
+      setFormat(normalizeFormat(freshProject.format));
+      setCellFormats(Object.fromEntries(Object.entries(freshProject.cellFormats ?? {}).map(([index, cellFormat]) => [index, normalizeFormat(cellFormat)])));
+      setCellTextRuns(freshProject.cellTextRuns ?? {});
+      setOffsetX(freshProject.offsetX);
+      setOffsetY(freshProject.offsetY);
+      retryAfter.current = 0;
       setSelectedIndex(0);
       setSelectedCellIndices([0]);
       setTextSelection(undefined);
       typingGroup.current = undefined;
       setOverflowIndices([]);
       setCustomEditorOpen(Boolean(freshProject.template.custom));
-      setDriveFiles(await listDriveEntries(token, driveFolderId));
       setDriveModalOpen(false);
       setProjectCreatorOpen(false);
       setNewProjectNameDraft("");
-      setNotice({ kind: "success", message: "Đã tạo tem mới trong thư mục đang mở." });
+      setNotice({ kind: "success", message: sample ? "Đã tạo tem mới từ mẫu. Hãy kiểm tra và sửa nội dung mẫu trước khi in." : "Đã tạo tem mới trong thư mục đang mở." });
+      try {
+        setDriveFiles(await listDriveEntries(token, driveFolderId));
+      } catch {
+        setNotice({ kind: "warning", message: "Đã tạo tem mới nhưng chưa làm mới được danh sách Drive." });
+      }
     } catch (error) {
       reportDriveError(error, "Tạo tem mới thất bại.");
     } finally {
@@ -2522,6 +2536,9 @@ export function LabelDesigner() {
                           setProjectCreatorOpen(false);
                           setNewProjectNameDraft("");
                         } else {
+                          const initialPaper = newProjectPaperOptions.find(paper => paper.id === template.id) ?? TOMY_TEMPLATES[0];
+                          setNewProjectTemplate(initialPaper);
+                          setUseLabelSample(Boolean(sampleFileName(initialPaper)));
                           setProjectCreatorOpen(true);
                           setDuplicateSource(undefined);
                           setFolderCreatorOpen(false);
@@ -2559,7 +2576,7 @@ export function LabelDesigner() {
                 )}
                 {projectCreatorOpen && (
                   <form
-                    className="project-create-form"
+                    className="project-create-form sample-create-form"
                     onSubmit={(event) => {
                       event.preventDefault();
                       void createNewDriveProject(newProjectNameDraft);
@@ -2572,7 +2589,21 @@ export function LabelDesigner() {
                       onChange={(event) => setNewProjectNameDraft(event.target.value)}
                       aria-label="Tên file tem mới"
                       placeholder="Tên file mới (không cần nhập .json)"
+                      disabled={busy}
                     />
+                    <label className="sample-paper-field">
+                      <span>Mã giấy</span>
+                      <select aria-label="Mã giấy tem mới" value={newProjectTemplate.id} disabled={busy} onChange={event => {
+                        const paper = newProjectPaperOptions.find(item => item.id === event.target.value);
+                        if (paper) { setNewProjectTemplate(paper); setUseLabelSample(Boolean(sampleFileName(paper))); }
+                      }}>
+                        {newProjectPaperOptions.map(paper => <option key={paper.id} value={paper.id}>{paper.name}</option>)}
+                      </select>
+                    </label>
+                    <label className="sample-use-field">
+                      <input type="checkbox" checked={useLabelSample} disabled={busy || !sampleFileName(newProjectTemplate)} onChange={event => setUseLabelSample(event.target.checked)} />
+                      Dùng tem mẫu
+                    </label>
                     <button
                       type="submit"
                       className="small-primary"
@@ -2591,12 +2622,13 @@ export function LabelDesigner() {
                     >
                       Hủy
                     </button>
+                    <span className="sample-create-hint">{useLabelSample ? "Sao chép nội dung và định dạng từ tem mẫu. Kiểm tra nội dung trước khi in." : "Tạo giấy tem trắng, không sao chép dữ liệu mẫu."}</span>
                   </form>
                 )}
                 <div className="drive-search-bar">
                   <input type="search" value={driveSearch} disabled={busy} onChange={(event) => setDriveSearch(event.target.value)} placeholder="Tìm trong thư mục này..." aria-label="Tìm trong thư mục này" />
                   {driveSearch && <button type="button" className="secondary-button" disabled={busy} onClick={() => setDriveSearch("")}>Xóa tìm kiếm</button>}
-                  <span aria-live="polite">{filteredDriveFiles.length}/{driveFiles.length} mục</span>
+                  <span aria-live="polite">{filteredDriveFiles.length}/{visibleDriveFiles.length} mục</span>
                 </div>
                 {duplicateSource && (
                   <form className="project-create-form" onSubmit={(event) => { event.preventDefault(); void duplicateFile(); }}>
@@ -2607,7 +2639,7 @@ export function LabelDesigner() {
                   </form>
                 )}
                 <div className="drive-file-list" aria-busy={busy}>
-                  {busy && driveFiles.length === 0 ? <div className="empty-drive">Đang tải...</div> : driveFiles.length === 0 ? (
+                  {busy && visibleDriveFiles.length === 0 ? <div className="empty-drive">Đang tải...</div> : visibleDriveFiles.length === 0 ? (
                     <div className="empty-drive">
                       <Icon name="folder" size={28} />
                       <strong>Thư mục này đang trống</strong>
