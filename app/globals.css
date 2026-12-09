@@ -844,6 +844,17 @@ textarea:focus-visible {
   display: grid;
 }
 
+/* Cutting guides are independent of cell layout and only visible in print. */
+.tem-thung-cut-guides {
+  display: none;
+  position: absolute;
+  inset: 0;
+  width: 210mm;
+  height: 297mm;
+  z-index: 2;
+  pointer-events: none;
+}
+
 .label-cell {
   position: relative;
   width: var(--label-width);
@@ -2077,8 +2088,13 @@ kbd {
   }
 
   .sheet-page.tem-thung-print-borders .label-cell {
-    border: 0.5mm solid #000 !important;
+    /* Match the screen content box: the SVG draws all cutting guides. */
+    border: 0 !important;
     box-shadow: none !important;
+  }
+
+  .sheet-page.tem-thung-print-borders .tem-thung-cut-guides {
+    display: block !important;
   }
 }
 

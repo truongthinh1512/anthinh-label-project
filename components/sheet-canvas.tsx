@@ -44,6 +44,65 @@ type SheetCanvasProps = {
   onCancelCut: () => void;
 };
 
+// The SVG viewBox is in millimetres. Keep the old 0.5 mm inner border
+// footprint at the outside perimeter: the new 1.5 mm stroke extends 1 mm
+// into the paper margin. Shared interior cuts are drawn only once.
+function CartonCutGuides({
+  template, offsetX, offsetY
+}: Pick<SheetCanvasProps, "template" | "offsetX" | "offsetY">) {
+  const stroke = 1;
+  const outsideShift = stroke / 2 - 0.5;
+  const { cols, rows, labelWidth, labelHeight, gapX, gapY } = template;
+  const width = cols * labelWidth + (cols - 1) * gapX;
+  const height = rows * labelHeight + (rows - 1) * gapY;
+  const left = -outsideShift;
+  const top = -outsideShift;
+  const right = width + outsideShift;
+  const bottom = height + outsideShift;
+  // Deduplicate coincident edges (including zero-gap shared edges).
+  const edges = (count: number, size: number, gap: number) =>
+    Array.from(new Set(Array.from({ length: count }, (_, i) => [
+      i * (size + gap), i * (size + gap) + size
+    ]).flat().map(value => Number(value.toFixed(8))))).sort((a, b) => a - b);
+  const xEdges = edges(cols, labelWidth, gapX);
+  const yEdges = edges(rows, labelHeight, gapY);
+  return (
+    <svg className="tem-thung-cut-guides" viewBox="0 0 210 297"
+      aria-hidden="true" focusable="false">
+      <g transform={`translate(${template.marginLeft + offsetX} ${template.marginTop + offsetY})`}
+        fill="none" stroke="#000" strokeWidth={stroke}>
+        {gapX === 0 && gapY === 0 ? (
+          <>
+            <rect x={left} y={top} width={right - left} height={bottom - top} />
+            {xEdges.slice(1, -1).map(x => (
+              <line key={`x-${x}`} x1={x} x2={x} y1={top} y2={bottom} />
+            ))}
+            {yEdges.slice(1, -1).map(y => (
+              <line key={`y-${y}`} x1={left} x2={right} y1={y} y2={y} />
+            ))}
+          </>
+        ) : (
+          // Defensive support for nonstandard carton templates with gaps.
+          <>
+            {xEdges.flatMap((edge, i) => Array.from({ length: rows }, (_, row) => {
+              const x = i === 0 ? left : i === xEdges.length - 1 ? right : edge;
+              const y1 = row === 0 ? top : row * (labelHeight + gapY);
+              const y2 = row === rows - 1 ? bottom : row * (labelHeight + gapY) + labelHeight;
+              return <line key={`x-${i}-${row}`} x1={x} x2={x} y1={y1} y2={y2} strokeLinecap="square" />;
+            }))}
+            {yEdges.flatMap((edge, i) => Array.from({ length: cols }, (_, col) => {
+              const y = i === 0 ? top : i === yEdges.length - 1 ? bottom : edge;
+              const x1 = col === 0 ? left : col * (labelWidth + gapX);
+              const x2 = col === cols - 1 ? right : col * (labelWidth + gapX) + labelWidth;
+              return <line key={`y-${i}-${col}`} x1={x1} x2={x2} y1={y} y2={y} strokeLinecap="square" />;
+            }))}
+          </>
+        )}
+      </g>
+    </svg>
+  );
+}
+
 function readEditorSelection(editor: HTMLDivElement) {
   const selection = window.getSelection();
   const anchorNode = selection?.anchorNode;
@@ -1022,6 +1081,9 @@ export function SheetCanvas({
               </div>
             )}
           </div>
+        )}
+        {!calibrationMode && template.id === "tem-thung" && (
+          <CartonCutGuides template={template} offsetX={offsetX} offsetY={offsetY} />
         )}
         <div className="label-grid" style={gridStyle}>
           {cells.map((value, index) => {
